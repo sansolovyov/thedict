@@ -1,0 +1,454 @@
+const std = @import("std");
+const Allocator = std.mem.Allocator;
+
+/// Normalize a headword/query for case-insensitive, diacritic-folded prefix lookup.
+/// Handles ASCII, Latin-1/Latin-Extended diacritics, and Cyrillic upper->lower folding.
+pub fn normalizeKey(allocator: Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, input.len);
+
+    var prev_space = true;
+    var i: usize = 0;
+    while (i < input.len) {
+        const cp_len = std.unicode.utf8ByteSequenceLength(input[i]) catch {
+            i += 1;
+            continue;
+        };
+        if (i + cp_len > input.len) break;
+        const cp = std.unicode.utf8Decode(input[i .. i + cp_len]) catch {
+            i += 1;
+            continue;
+        };
+        i += cp_len;
+
+        // Skip combining diacritical marks (U+0300..U+036F)
+        if (cp >= 0x0300 and cp <= 0x036F) continue;
+
+        if (cp == ' ' or cp == '\t' or cp == '\r' or cp == '\n' or cp == 0x00A0) {
+            if (!prev_space) {
+                try out.append(allocator, ' ');
+                prev_space = true;
+            }
+            continue;
+        }
+        prev_space = false;
+
+        const folded = foldCodepoint(cp);
+        var buf: [4]u8 = undefined;
+        const enc_len = std.unicode.utf8Encode(folded, &buf) catch continue;
+        try out.appendSlice(allocator, buf[0..enc_len]);
+    }
+
+    // Trim trailing space
+    while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') {
+        _ = out.pop();
+    }
+
+    return try out.toOwnedSlice(allocator);
+}
+
+fn foldCodepoint(cp: u21) u21 {
+    if (cp >= 'A' and cp <= 'Z') return cp + 32;
+    // Cyrillic uppercase А-Я (U+0410..U+042F) -> а-я
+    if (cp >= 0x0410 and cp <= 0x042F) return cp + 0x20;
+    // Cyrillic extensions (Ё, Є, І, Ї, Ґ)
+    return switch (cp) {
+        0x0401 => 0x0451, // Ё -> ё
+        0x0404 => 0x0454, // Є -> є
+        0x0406 => 0x0456, // І -> і
+        0x0407 => 0x0457, // Ї -> ї
+        0x0490 => 0x0491, // Ґ -> ґ
+        // Common Latin-1 & Latin-Extended-A accented letters -> base ASCII
+        0x00C0...0x00C5, 0x00E0...0x00E5, 0x0100...0x0105 => 'a',
+        0x00C7, 0x00E7, 0x0106...0x010D => 'c',
+        0x010E...0x0111 => 'd',
+        0x00C8...0x00CB, 0x00E8...0x00EB, 0x0112...0x011B => 'e',
+        0x011C...0x0123 => 'g',
+        0x0124...0x0127 => 'h',
+        0x00CC...0x00CF, 0x00EC...0x00EF, 0x0128...0x0131 => 'i',
+        0x0134...0x0135 => 'j',
+        0x0136...0x0137 => 'k',
+        0x0139...0x0142 => 'l',
+        0x00D1, 0x00F1, 0x0143...0x0148 => 'n',
+        0x00D2...0x00D6, 0x00D8, 0x00F2...0x00F6, 0x00F8, 0x014C...0x0151 => 'o',
+        0x0154...0x0159 => 'r',
+        0x015A...0x0161 => 's',
+        0x0162...0x0167 => 't',
+        0x00D9...0x00DC, 0x00F9...0x00FC, 0x0168...0x0173 => 'u',
+        0x0174...0x0175 => 'w',
+        0x00DD, 0x00FD, 0x00FF, 0x0176...0x0178 => 'y',
+        0x0179...0x017E => 'z',
+        else => cp,
+    };
+}
+
+/// Compute the exclusive upper bound for a SQLite `norm_key >= prefix AND norm_key < upper` range scan.
+/// Returns `null` if no upper bound exists (empty prefix or all 0xFF bytes).
+pub fn prefixUpperBound(allocator: Allocator, prefix: []const u8) !?[]u8 {
+    if (prefix.len == 0) return null;
+    var i: usize = prefix.len;
+    while (i > 0) {
+        i -= 1;
+        if (prefix[i] < 0xFF) {
+            const buf = try allocator.alloc(u8, i + 1);
+            @memcpy(buf[0..i], prefix[0..i]);
+            buf[i] = prefix[i] + 1;
+            return buf;
+        }
+    }
+    return null;
+}
+
+/// Extract a clean 1-line plain-text snippet (~max_bytes UTF-8) from HTML for Redict-style search results.
+/// Skips `<style>`, `<script>`, `<head>`, and hidden `<h1 class="title">` elements, decodes common HTML entities,
+/// and strips a duplicate leading headword if present.
+pub fn extractSnippet(
+    allocator: Allocator,
+    html: []const u8,
+    headword: []const u8,
+    max_bytes: usize,
+) ![]u8 {
+    // Prefer starting from `.def` or `.sense-text` or `.senses` if present (gives crisp definition preview!)
+    const start_slice = blk: {
+        const markers = [_][]const u8{
+            "class=\"def\"",
+            "class=\"sense-text\"",
+            "class=\"senses\"",
+        };
+        for (markers) |marker| {
+            if (std.mem.indexOf(u8, html, marker)) |pos| {
+                if (std.mem.indexOfScalarPos(u8, html, pos, '>')) |gt| {
+                    break :blk html[gt + 1 ..];
+                }
+            }
+        }
+        break :blk html;
+    };
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, @min(max_bytes + 16, 256));
+
+    var i: usize = 0;
+    var prev_space = true;
+    var skip_until_close: ?[]const u8 = null;
+
+    while (i < start_slice.len and out.items.len < max_bytes) {
+        if (skip_until_close) |close_tag| {
+            if (indexOfIgnoreCasePos(start_slice, i, close_tag)) |end_pos| {
+                i = end_pos + close_tag.len;
+                skip_until_close = null;
+                continue;
+            } else break;
+        }
+
+        const c = start_slice[i];
+        if (c == '<') {
+            const tag_end = std.mem.indexOfScalarPos(u8, start_slice, i + 1, '>') orelse break;
+            const tag_body = start_slice[i + 1 .. tag_end];
+            if (startsWithIgnoreCase(tag_body, "style")) {
+                skip_until_close = "</style>";
+            } else if (startsWithIgnoreCase(tag_body, "script")) {
+                skip_until_close = "</script>";
+            } else if (startsWithIgnoreCase(tag_body, "head")) {
+                skip_until_close = "</head>";
+            } else if (!prev_space and isBlockTag(tag_body)) {
+                try out.append(allocator, ' ');
+                prev_space = true;
+            }
+            i = tag_end + 1;
+            continue;
+        }
+
+        if (c == '&') {
+            if (std.mem.indexOfScalarPos(u8, start_slice, i + 1, ';')) |semi| {
+                if (semi - i <= 12) {
+                    const ent = start_slice[i + 1 .. semi];
+                    var num_buf: [4]u8 = undefined;
+                    if (decodeEntityBuf(ent, &num_buf)) |decoded| {
+                        if (std.mem.eql(u8, decoded, " ")) {
+                            if (!prev_space) {
+                                try out.append(allocator, ' ');
+                                prev_space = true;
+                            }
+                        } else {
+                            try out.appendSlice(allocator, decoded);
+                            prev_space = false;
+                        }
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+            if (!prev_space) {
+                try out.append(allocator, ' ');
+                prev_space = true;
+            }
+            i += 1;
+            continue;
+        }
+
+        const cp_len = std.unicode.utf8ByteSequenceLength(c) catch {
+            i += 1;
+            continue;
+        };
+        if (i + cp_len > start_slice.len) break;
+        if (out.items.len + cp_len > max_bytes) break;
+        try out.appendSlice(allocator, start_slice[i .. i + cp_len]);
+        prev_space = false;
+        i += cp_len;
+    }
+
+    var text = std.mem.trim(u8, out.items, " \t\r\n");
+
+    // Strip leading headword repetition if fallback scanned from top of entry
+    if (headword.len > 0 and text.len > headword.len + 2 and startsWithIgnoreCase(text, headword)) {
+        const after = std.mem.trimStart(u8, text[headword.len..], " \t:;,-—–.");
+        if (after.len >= 8) text = after;
+    }
+
+    const res = try allocator.dupe(u8, text);
+    out.deinit(allocator);
+    return res;
+}
+
+fn isBlockTag(tag_body: []const u8) bool {
+    const trimmed = std.mem.trimStart(u8, tag_body, "/ \t");
+    const blocks = [_][]const u8{ "p", "div", "br", "li", "tr", "td", "h1", "h2", "h3", "h4", "hr", "dd", "dt" };
+    for (blocks) |b| {
+        if (startsWithIgnoreCase(trimmed, b)) {
+            if (trimmed.len == b.len or trimmed[b.len] == ' ' or trimmed[b.len] == '/' or trimmed[b.len] == '\t') {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn decodeEntityBuf(ent: []const u8, num_buf: *[4]u8) ?[]const u8 {
+    if (ent.len >= 2 and ent[0] == '#') {
+        const cp_opt: ?u21 = if (ent.len >= 3 and (ent[1] == 'x' or ent[1] == 'X'))
+            std.fmt.parseInt(u21, ent[2..], 16) catch null
+        else
+            std.fmt.parseInt(u21, ent[1..], 10) catch null;
+        if (cp_opt) |cp| {
+            if (cp == 0x00A0 or cp == ' ' or cp == '\t' or cp == '\n') return " ";
+            const n = std.unicode.utf8Encode(cp, num_buf) catch return null;
+            return num_buf[0..n];
+        }
+        return null;
+    }
+    if (std.mem.eql(u8, ent, "amp")) return "&";
+    if (std.mem.eql(u8, ent, "lt")) return "<";
+    if (std.mem.eql(u8, ent, "gt")) return ">";
+    if (std.mem.eql(u8, ent, "quot")) return "\"";
+    if (std.mem.eql(u8, ent, "apos")) return "'";
+    if (std.mem.eql(u8, ent, "nbsp")) return " ";
+    if (std.mem.eql(u8, ent, "mdash")) return "—";
+    if (std.mem.eql(u8, ent, "ndash")) return "–";
+    if (std.mem.eql(u8, ent, "lsquo")) return "‘";
+    if (std.mem.eql(u8, ent, "rsquo")) return "’";
+    if (std.mem.eql(u8, ent, "ldquo")) return "“";
+    if (std.mem.eql(u8, ent, "rdquo")) return "”";
+    return null;
+}
+
+/// Produce a compact, word-boundary-safe short title suitable for horizontal filter pills.
+pub fn makeShortTitle(title: []const u8, max_bytes: usize) []const u8 {
+    var t = std.mem.trim(u8, title, " \t\r\n");
+    const suffixes = [_][]const u8{
+        " Unabridged Dictionary",
+        " Dictionary",
+        " Unabridged",
+    };
+    for (suffixes) |suf| {
+        if (t.len > max_bytes and endsWithIgnoreCase(t, suf) and t.len - suf.len >= 4) {
+            t = std.mem.trimEnd(u8, t[0 .. t.len - suf.len], " \t-:,");
+        }
+    }
+    if (t.len <= max_bytes) return t;
+    // Truncate cleanly at last space before max_bytes
+    if (std.mem.lastIndexOfScalar(u8, t[0..max_bytes], ' ')) |sp| {
+        if (sp >= 4) return t[0..sp];
+    }
+    // Otherwise step back to a UTF-8 codepoint boundary
+    var end = max_bytes;
+    while (end > 0 and (t[end] & 0xC0) == 0x80) : (end -= 1) {}
+    return t[0..end];
+}
+
+pub fn startsWithIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (haystack.len < needle.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..needle.len], needle);
+}
+
+pub fn indexOfIgnoreCasePos(haystack: []const u8, start: usize, needle: []const u8) ?usize {
+    if (needle.len == 0) return start;
+    if (start + needle.len > haystack.len) return null;
+    var i = start;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return i;
+    }
+    return null;
+}
+
+pub fn writeJsonString(writer: *std.Io.Writer, s: []const u8) !void {
+    try writer.writeByte('"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try writer.writeAll("\\\""),
+            '\\' => try writer.writeAll("\\\\"),
+            '\n' => try writer.writeAll("\\n"),
+            '\r' => try writer.writeAll("\\r"),
+            '\t' => try writer.writeAll("\\t"),
+            0x08 => try writer.writeAll("\\b"),
+            0x0C => try writer.writeAll("\\f"),
+            else => {
+                if (c < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{c});
+                } else {
+                    try writer.writeByte(c);
+                }
+            },
+        }
+    }
+    try writer.writeByte('"');
+}
+
+pub fn writeHtmlEscaped(writer: *std.Io.Writer, s: []const u8) !void {
+    for (s) |c| {
+        switch (c) {
+            '&' => try writer.writeAll("&amp;"),
+            '<' => try writer.writeAll("&lt;"),
+            '>' => try writer.writeAll("&gt;"),
+            '"' => try writer.writeAll("&quot;"),
+            '\'' => try writer.writeAll("&#39;"),
+            else => try writer.writeByte(c),
+        }
+    }
+}
+
+pub fn guessMimeType(path: []const u8) []const u8 {
+    if (endsWithIgnoreCase(path, ".css")) return "text/css";
+    if (endsWithIgnoreCase(path, ".js")) return "application/javascript";
+    if (endsWithIgnoreCase(path, ".html") or endsWithIgnoreCase(path, ".htm")) return "text/html";
+    if (endsWithIgnoreCase(path, ".png")) return "image/png";
+    if (endsWithIgnoreCase(path, ".jpg") or endsWithIgnoreCase(path, ".jpeg")) return "image/jpeg";
+    if (endsWithIgnoreCase(path, ".gif")) return "image/gif";
+    if (endsWithIgnoreCase(path, ".webp")) return "image/webp";
+    if (endsWithIgnoreCase(path, ".svg")) return "image/svg+xml";
+    if (endsWithIgnoreCase(path, ".woff2")) return "font/woff2";
+    if (endsWithIgnoreCase(path, ".woff")) return "font/woff";
+    if (endsWithIgnoreCase(path, ".ttf")) return "font/ttf";
+    if (endsWithIgnoreCase(path, ".otf")) return "font/otf";
+    if (endsWithIgnoreCase(path, ".mp3")) return "audio/mpeg";
+    if (endsWithIgnoreCase(path, ".ogg")) return "audio/ogg";
+    if (endsWithIgnoreCase(path, ".wav")) return "audio/wav";
+    return "application/octet-stream";
+}
+
+pub fn endsWithIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
+}
+
+/// Normalize resource paths from MDict (`\webster1913.css` or `/foo/bar.png`) -> `webster1913.css`
+pub fn normalizeResourcePath(allocator: Allocator, raw: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var started = false;
+    for (raw) |c| {
+        const ch = if (c == '\\') '/' else std.ascii.toLower(c);
+        if (!started and (ch == '/' or ch == '.')) continue;
+        started = true;
+        try out.append(allocator, ch);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Generate a filesystem-safe slug from a dictionary title or filename.
+pub fn slugify(allocator: Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var prev_dash = true;
+    for (input) |c| {
+        if (std.ascii.isAlphanumeric(c)) {
+            try out.append(allocator, std.ascii.toLower(c));
+            prev_dash = false;
+        } else if (!prev_dash and out.items.len > 0) {
+            try out.append(allocator, '-');
+            prev_dash = true;
+        }
+        if (out.items.len >= 48) break;
+    }
+    while (out.items.len > 0 and out.items[out.items.len - 1] == '-') {
+        _ = out.pop();
+    }
+    if (out.items.len == 0) {
+        try out.appendSlice(allocator, "dictionary");
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Strip simple XML/HTML tags from metadata values (e.g. MDict Title/Description).
+pub fn stripHtmlTags(allocator: Allocator, html: []const u8) ![]u8 {
+    return extractSnippet(allocator, html, "", html.len);
+}
+
+/// Decode XML character entities in MDict header attributes (`&lt;`, `&quot;`, `&#x27;`, etc.).
+pub fn decodeXmlEntities(allocator: Allocator, input: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < input.len) {
+        if (input[i] == '&') {
+            if (std.mem.indexOfScalarPos(u8, input, i + 1, ';')) |semi| {
+                if (semi - i <= 12) {
+                    const ent = input[i + 1 .. semi];
+                    var num_buf: [4]u8 = undefined;
+                    if (decodeEntityBuf(ent, &num_buf)) |d| {
+                        try out.appendSlice(allocator, d);
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        try out.append(allocator, input[i]);
+        i += 1;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+test "normalizeKey folds accents and Cyrillic" {
+    const gpa = std.testing.allocator;
+    const k1 = try normalizeKey(gpa, "  Café  ");
+    defer gpa.free(k1);
+    try std.testing.expectEqualStrings("cafe", k1);
+
+    const k2 = try normalizeKey(gpa, "Їжак");
+    defer gpa.free(k2);
+    try std.testing.expectEqualStrings("їжак", k2);
+
+    const k3 = try normalizeKey(gpa, "Naïve   Art");
+    defer gpa.free(k3);
+    try std.testing.expectEqualStrings("naive art", k3);
+}
+
+test "extractSnippet prefers .def and strips tags" {
+    const gpa = std.testing.allocator;
+    const html =
+        \\<div class="w1913"><div class="entry"><div class="hw">Abaft</div>
+        \\<div class="senses"><div class="sense"><span class="def">Toward&#160;the stern; &amp; aft.</span></div></div>
+        \\</div></div>
+    ;
+    const snip = try extractSnippet(gpa, html, "Abaft", 120);
+    defer gpa.free(snip);
+    try std.testing.expectEqualStrings("Toward the stern; & aft.", snip);
+    try std.testing.expectEqualStrings("Webster's 1913", makeShortTitle("Webster's 1913 Unabridged Dictionary", 24));
+}

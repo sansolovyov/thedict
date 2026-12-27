@@ -1,0 +1,4 @@
+module CTheDict {
+    header "thedict.h"
+    export *
+}

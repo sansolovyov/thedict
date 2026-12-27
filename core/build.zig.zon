@@ -1,0 +1,13 @@
+.{
+    .name = .thedict,
+    .version = "0.1.0",
+    .fingerprint = 0xdac443f6ebd9f1ad,
+    .minimum_zig_version = "0.17.0",
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "include",
+        "src",
+        "vendor/sqlite",
+    },
+}

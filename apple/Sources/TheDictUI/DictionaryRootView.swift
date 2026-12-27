@@ -1,0 +1,475 @@
+import SwiftUI
+import UniformTypeIdentifiers
+import TheDictCore
+
+/// Main dictionary experience combining Redict's instant search + preview list
+/// with macOS Dictionary.app's multi-dictionary switching and article browsing.
+public struct DictionaryRootView: View {
+    @Bindable private var store: DictionaryStore
+    @State private var showDictionariesSheet = false
+    @State private var showBookmarksSheet = false
+    @State private var showAppearancePopover = false
+    @State private var showImporter = false
+    @FocusState private var searchFocused: Bool
+
+    public init(store: DictionaryStore) {
+        self.store = store
+    }
+
+    public var body: some View {
+        NavigationStack {
+            VStack(spacing: 0) {
+                searchHeader
+                dictionaryFilterStrip
+                Divider()
+                contentArea
+            }
+            .navigationTitle("")
+            #if os(iOS)
+            .navigationBarHidden(true)
+            #endif
+            .task {
+                await store.loadInitialState()
+            }
+            .sheet(isPresented: $showDictionariesSheet) {
+                DictionariesManagerView(store: store, onRequestImport: {
+                    showDictionariesSheet = false
+                    showImporter = true
+                })
+            }
+            .sheet(isPresented: $showBookmarksSheet) {
+                BookmarksHistoryView(store: store, onSelectWord: { word in
+                    showBookmarksSheet = false
+                    Task { await store.openWord(word) }
+                })
+            }
+            .fileImporter(
+                isPresented: $showImporter,
+                allowedContentTypes: [.data, .item],
+                allowsMultipleSelection: false
+            ) { result in
+                if case .success(let urls) = result, let url = urls.first {
+                    Task {
+                        let accessed = url.startAccessingSecurityScopedResource()
+                        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                        await store.importFile(url: url)
+                    }
+                }
+            }
+            .alert("Error", isPresented: Binding(
+                get: { store.errorMessage != nil },
+                set: { if !$0 { store.errorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) { store.errorMessage = nil }
+            } message: {
+                Text(store.errorMessage ?? "")
+            }
+        }
+    }
+
+    // MARK: - Top Search Bar (Redict-style clean header)
+
+    private var searchHeader: some View {
+        HStack(spacing: 10) {
+            if store.currentLookup != nil {
+                Button {
+                    Task { await store.navigateBack() }
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 17, weight: .semibold))
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Back")
+            }
+
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .font(.system(size: 15))
+
+                TextField("Look up a word…", text: Binding(
+                    get: { store.query },
+                    set: { newVal in
+                        if store.currentLookup != nil {
+                            store.closeArticle()
+                        }
+                        store.updateQuery(newVal)
+                    }
+                ))
+                .textFieldStyle(.plain)
+                .font(.system(size: 17, weight: .medium))
+                .focused($searchFocused)
+                #if os(iOS)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                #endif
+                .onSubmit {
+                    Task { await store.openWord(store.query) }
+                }
+
+                if !store.query.isEmpty {
+                    Button {
+                        store.updateQuery("")
+                        store.closeArticle()
+                        searchFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.tertiary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 9)
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+            if let lookup = store.currentLookup, lookup.found {
+                Button {
+                    Task { await store.toggleCurrentBookmark() }
+                } label: {
+                    let isBookmarked = lookup.entries.first?.bookmarked ?? false
+                    Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
+                        .font(.system(size: 17))
+                        .foregroundStyle(isBookmarked ? .orange : .primary)
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    showAppearancePopover.toggle()
+                } label: {
+                    Image(systemName: "textformat.size")
+                        .font(.system(size: 17))
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .popover(isPresented: $showAppearancePopover) {
+                    appearanceControls
+                        .padding()
+                        .frame(width: 260)
+                        .presentationCompactAdaptation(.popover)
+                }
+            } else {
+                Button {
+                    showBookmarksSheet = true
+                } label: {
+                    Image(systemName: "bookmark")
+                        .font(.system(size: 17))
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    showDictionariesSheet = true
+                } label: {
+                    Image(systemName: "books.vertical")
+                        .font(.system(size: 17))
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+    }
+
+    // MARK: - Dictionary.app-style Filter Strip
+
+    private var dictionaryFilterStrip: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                filterPill(title: "All", isSelected: store.selectedDictId == nil) {
+                    Task { await store.selectDictionaryFilter(nil) }
+                }
+                ForEach(store.dictionaries.filter(\.enabled)) { dict in
+                    filterPill(title: dict.shortTitle, isSelected: store.selectedDictId == dict.id) {
+                        Task { await store.selectDictionaryFilter(dict.id) }
+                    }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func filterPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 5)
+                .background(
+                    isSelected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.10),
+                    in: Capsule()
+                )
+                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+        }
+        .buttonStyle(.plain)
+    }
+
+    // MARK: - Main Content Area
+
+    @ViewBuilder
+    private var contentArea: some View {
+        if store.isImporting {
+            VStack(spacing: 12) {
+                ProgressView()
+                Text("Importing dictionary…")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if let lookup = store.currentLookup {
+            #if canImport(WebKit)
+            ArticleWebView(html: lookup.html) { targetWord in
+                Task { await store.openWord(targetWord) }
+            }
+            #else
+            ScrollView {
+                Text(lookup.entries.map(\.snippet).joined(separator: "\n\n"))
+                    .padding()
+            }
+            #endif
+        } else if !store.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            searchResultsList
+        } else if store.dictionaries.isEmpty {
+            emptyLibraryState
+        } else {
+            recentHistoryList
+        }
+    }
+
+    // Redict-style dense, scannable results list with 1-line definition preview
+    private var searchResultsList: some View {
+        List(store.searchHits) { hit in
+            Button {
+                searchFocused = false
+                Task { await store.openHit(hit) }
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(hit.word)
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Spacer(minLength: 4)
+                        if store.selectedDictId == nil {
+                            Text(hit.dictTitle)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                    if !hit.snippet.isEmpty {
+                        Text(hit.snippet)
+                            .font(.system(size: 14))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+                .padding(.vertical, 3)
+            }
+            .buttonStyle(.plain)
+        }
+        .listStyle(.plain)
+    }
+
+    private var recentHistoryList: some View {
+        List {
+            if !store.history.isEmpty {
+                Section {
+                    ForEach(store.history) { item in
+                        Button {
+                            searchFocused = false
+                            Task { await store.openWord(item.word) }
+                        } label: {
+                            HStack {
+                                Image(systemName: "clock")
+                                    .foregroundStyle(.tertiary)
+                                    .font(.system(size: 14))
+                                Text(item.word)
+                                    .font(.system(size: 16))
+                                Spacer()
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } header: {
+                    HStack {
+                        Text("Recent")
+                        Spacer()
+                        Button("Clear") {
+                            Task { await store.clearHistory() }
+                        }
+                        .font(.caption)
+                    }
+                }
+            }
+        }
+        .listStyle(.plain)
+    }
+
+    private var emptyLibraryState: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "book.closed")
+                .font(.system(size: 44))
+                .foregroundStyle(.secondary)
+            Text("No Dictionaries Installed")
+                .font(.headline)
+            Text("Import an MDict (.mdx), Slob (.slob), or .thedict file to get started.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 32)
+            Button("Import Dictionary") {
+                showImporter = true
+            }
+            .buttonStyle(.borderedProminent)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var appearanceControls: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Appearance")
+                .font(.headline)
+
+            Picker("Theme", selection: Binding(
+                get: { store.theme },
+                set: { newTheme in
+                    store.theme = newTheme
+                    Task { await store.rerenderCurrent() }
+                }
+            )) {
+                ForEach(TheDictTheme.allCases, id: \.self) { t in
+                    Text(t.label).tag(t)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            HStack {
+                Text("Text Size")
+                    .font(.subheadline)
+                Spacer()
+                Button("A-") {
+                    store.fontScale = max(0.75, store.fontScale - 0.1)
+                    Task { await store.rerenderCurrent() }
+                }
+                .buttonStyle(.bordered)
+                Text("\(Int(store.fontScale * 100))%")
+                    .font(.caption.monospacedDigit())
+                    .frame(width: 44)
+                Button("A+") {
+                    store.fontScale = min(2.0, store.fontScale + 0.1)
+                    Task { await store.rerenderCurrent() }
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+}
+
+// MARK: - Dictionaries Manager Sheet
+
+private struct DictionariesManagerView: View {
+    @Bindable var store: DictionaryStore
+    let onRequestImport: () -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(store.dictionaries) { dict in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Toggle(isOn: Binding(
+                            get: { dict.enabled },
+                            set: { val in Task { await store.setDictionaryEnabled(dict, enabled: val) } }
+                        )) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(dict.title).font(.headline)
+                                Text("\(dict.entryCount) entries · \(dict.sourceFormat.uppercased())")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+
+                        Picker("Styling", selection: Binding(
+                            get: { TheDictCssMode(rawValue: dict.cssMode) ?? .dictWithTheme },
+                            set: { mode in Task { await store.setDictionaryCssMode(dict, mode: mode) } }
+                        )) {
+                            ForEach(TheDictCssMode.allCases, id: \.self) { m in
+                                Text(m.label).tag(m)
+                            }
+                        }
+                        .pickerStyle(.menu)
+                        .font(.caption)
+                    }
+                    .padding(.vertical, 4)
+                    .swipeActions {
+                        Button("Delete", role: .destructive) {
+                            Task { await store.removeDictionary(dict) }
+                        }
+                    }
+                }
+                .onMove { from, to in
+                    Task { await store.moveDictionaries(from: from, to: to) }
+                }
+            }
+            .navigationTitle("Dictionaries")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        onRequestImport()
+                    } label: {
+                        Label("Import", systemImage: "plus")
+                    }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Bookmarks & History Sheet
+
+private struct BookmarksHistoryView: View {
+    @Bindable var store: DictionaryStore
+    let onSelectWord: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if store.bookmarks.isEmpty {
+                    Text("No saved words yet.")
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(store.bookmarks) { bm in
+                        Button {
+                            onSelectWord(bm.word)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(bm.word).font(.headline)
+                                if !bm.snippet.isEmpty {
+                                    Text(bm.snippet)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .navigationTitle("Bookmarks")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,19 @@
+# Zig
+.zig-cache/
+zig-out/
+
+# Swift / Xcode
+.build/
+.swiftpm/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+DerivedData/
+*.xcframework/
+
+# Local test data & databases
+*.thedict
+*.db
+*.db-wal
+*.db-shm
+data/
+.DS_Store

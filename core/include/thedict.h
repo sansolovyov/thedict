@@ -1,0 +1,189 @@
+#ifndef THEDICT_H
+#define THEDICT_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct TheDictLibrary TheDictLibrary;
+
+typedef enum TheDictTheme {
+    THEDICT_THEME_LIGHT = 0,
+    THEDICT_THEME_DARK  = 1,
+    THEDICT_THEME_SEPIA = 2,
+} TheDictTheme;
+
+typedef enum TheDictCssMode {
+    THEDICT_CSS_DICT_WITH_THEME = 0, // Use dictionary CSS + inject app theme tokens/overrides
+    THEDICT_CSS_UNIFIED         = 1, // Ignore dictionary CSS; render with clean unified app typography
+    THEDICT_CSS_DICT_RAW        = 2, // Use dictionary CSS as-is with minimal container reset
+} TheDictCssMode;
+
+// --- Lifecycle ---
+
+/// Open (or initialize) a dictionary library in `data_dir`.
+/// Returns NULL on error and populates `*err_out` (caller frees via `thedict_free_string`).
+TheDictLibrary* thedict_open(const char* data_dir, char** err_out);
+
+/// Close the library and release all SQLite handles and memory.
+void thedict_close(TheDictLibrary* lib);
+
+/// Free a NUL-terminated UTF-8 string returned by any `thedict_*` function.
+void thedict_free_string(char* str);
+
+/// Free a binary buffer returned by `thedict_get_resource`.
+void thedict_free_bytes(uint8_t* data, size_t len);
+
+// --- Dictionary import & management ---
+
+/// Import an MDict dictionary (.mdx, plus optional .mdd and optional .css).
+/// If `mdd_path` or `css_path` is NULL, sibling files next to `mdx_path` are auto-detected.
+/// Returns a JSON object describing the imported dictionary, or NULL on error.
+char* thedict_import_mdict(
+    TheDictLibrary* lib,
+    const char* mdx_path,
+    const char* mdd_path,
+    const char* css_path,
+    char** err_out
+);
+
+/// Import a Slob (.slob) dictionary file.
+/// Returns a JSON object describing the imported dictionary, or NULL on error.
+char* thedict_import_slob(
+    TheDictLibrary* lib,
+    const char* slob_path,
+    char** err_out
+);
+
+/// Attach an existing `.thedict` SQLite dictionary file to the library.
+/// Returns a JSON object describing the dictionary, or NULL on error.
+char* thedict_attach_dict(
+    TheDictLibrary* lib,
+    const char* thedict_path,
+    char** err_out
+);
+
+/// Return a JSON array of all registered dictionaries ordered by `sort_order`.
+char* thedict_list_dictionaries(TheDictLibrary* lib, char** err_out);
+
+/// Enable (`enabled != 0`) or disable (`enabled == 0`) a dictionary. Returns 0 on success.
+int32_t thedict_set_dictionary_enabled(
+    TheDictLibrary* lib,
+    const char* dict_id,
+    int32_t enabled,
+    char** err_out
+);
+
+/// Set the rendering CSS mode (`TheDictCssMode`) for a dictionary. Returns 0 on success.
+int32_t thedict_set_dictionary_css_mode(
+    TheDictLibrary* lib,
+    const char* dict_id,
+    int32_t css_mode,
+    char** err_out
+);
+
+/// Reorder dictionaries according to `dict_ids[0..count]`. Returns 0 on success.
+int32_t thedict_set_dictionary_order(
+    TheDictLibrary* lib,
+    const char* const* dict_ids,
+    size_t count,
+    char** err_out
+);
+
+/// Remove a dictionary from the library. If `delete_file != 0`, removes its `.thedict` file on disk.
+/// Returns 0 on success.
+int32_t thedict_remove_dictionary(
+    TheDictLibrary* lib,
+    const char* dict_id,
+    int32_t delete_file,
+    char** err_out
+);
+
+// --- Search & Lookup ---
+
+/// Prefix/exact search across enabled dictionaries (or a single dictionary if `dict_id_filter` is non-NULL/non-empty).
+/// Returns JSON array:
+/// `[{"word":"...","norm_key":"...","dict_id":"...","dict_title":"...","article_id":123,"snippet":"...","exact":true}]`
+char* thedict_search(
+    TheDictLibrary* lib,
+    const char* query,
+    const char* dict_id_filter,
+    uint32_t limit,
+    char** err_out
+);
+
+/// Look up `query` and render matching articles into self-contained HTML5 for WebView display.
+/// If `dict_id_filter` is NULL/empty, searches all enabled dictionaries in order (like macOS Dictionary.app "All").
+/// Returns JSON:
+/// `{"query":"...","found":true,"entries":[{"dict_id":"...","dict_title":"...","headword":"...","article_id":123,"snippet":"...","bookmarked":false}],"html":"<!doctype html>..."}`
+char* thedict_lookup_html(
+    TheDictLibrary* lib,
+    const char* query,
+    const char* dict_id_filter,
+    int32_t theme,
+    float font_scale,
+    char** err_out
+);
+
+/// Render a specific article by `dict_id` and `article_id` into self-contained HTML5.
+/// Returns JSON matching `thedict_lookup_html`.
+char* thedict_render_article_html(
+    TheDictLibrary* lib,
+    const char* dict_id,
+    int64_t article_id,
+    const char* headword,
+    int32_t theme,
+    float font_scale,
+    char** err_out
+);
+
+/// Fetch a raw binary resource (CSS, image, font, audio) stored inside a dictionary.
+/// Returns 0 on success (caller frees `*data_out` via `thedict_free_bytes` and `*mime_out` via `thedict_free_string`),
+/// 1 if not found, or -1 on error.
+int32_t thedict_get_resource(
+    TheDictLibrary* lib,
+    const char* dict_id,
+    const char* resource_path,
+    uint8_t** data_out,
+    size_t* len_out,
+    char** mime_out,
+    char** err_out
+);
+
+// --- History & Bookmarks ---
+
+/// Record a lookup in search history. Returns 0 on success.
+int32_t thedict_add_history(
+    TheDictLibrary* lib,
+    const char* word,
+    const char* dict_id,
+    char** err_out
+);
+
+/// List recent search history entries as a JSON array.
+char* thedict_list_history(TheDictLibrary* lib, uint32_t limit, char** err_out);
+
+/// Clear all search history. Returns 0 on success.
+int32_t thedict_clear_history(TheDictLibrary* lib, char** err_out);
+
+/// Toggle a bookmark for `(word, dict_id)`.
+/// Returns 1 if bookmarked, 0 if removed, -1 on error.
+int32_t thedict_toggle_bookmark(
+    TheDictLibrary* lib,
+    const char* word,
+    const char* dict_id,
+    const char* snippet,
+    char** err_out
+);
+
+/// List bookmarks as a JSON array.
+char* thedict_list_bookmarks(TheDictLibrary* lib, uint32_t limit, char** err_out);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif // THEDICT_H
