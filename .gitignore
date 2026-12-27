@@ -2,13 +2,16 @@
 .zig-cache/
 zig-out/
 
-# Swift / Xcode
+# Swift / Xcode / xtool
 .build/
 .swiftpm/
 *.xcodeproj/xcuserdata/
 *.xcworkspace/xcuserdata/
 DerivedData/
 *.xcframework/
+apple/.xcframework-build*
+apple/xtool/
+.xtool-tmp/
 
 # Local test data & databases
 *.thedict

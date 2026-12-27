@@ -32,8 +32,11 @@ mise exec -- zig build
 # Run all Zig unit tests (core + C ABI)
 mise exec -- zig build test
 
-# ReleaseFast build (used for benchmarks & Apple XCFramework)
+# ReleaseFast build (used for benchmarks & full installs)
 mise exec -- zig build -Doptimize=ReleaseFast
+
+# Library + C headers only (no CLI; used for iOS/macOS cross-builds)
+mise exec -- zig build lib -Doptimize=ReleaseFast
 
 # Optional: dynamic library (.so / .dylib) instead of static archive
 mise exec -- zig build -Dlinkage=dynamic
@@ -51,8 +54,11 @@ mise exec -- zig build -Dlinkage=dynamic
 After building `core/zig-out/`, verify that `libthedict.a` exports both `thedict_*` and `sqlite3_*` symbols and links cleanly as strict C11:
 
 ```bash
-# 1. Verify self-contained archive symbols
-nm -g core/zig-out/lib/libthedict.a | grep -E ' T _?(thedict_open|sqlite3_open_v2)$'
+# 1. Verify self-contained archive symbols (both thedict_* and sqlite3_* required)
+syms="$(nm -g core/zig-out/lib/libthedict.a)"
+for sym in thedict_open thedict_import_stardict sqlite3_open_v2; do
+    echo "$syms" | grep -E " T _?${sym}$"
+done
 
 # 2. Strict C11 compile, link, and run smoke test (Linux: -lpthread -ldl -lm)
 cat <<'EOF' > /tmp/thedict_c11_smoke.c

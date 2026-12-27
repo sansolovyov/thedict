@@ -67,11 +67,11 @@ discover_ios_sdk() {
         return 1
     fi
 
-    # Prefer canonical iPhoneOS.sdk, then any versioned iPhoneOS*.sdk directory
+    # Prefer canonical iPhoneOS.sdk, then any versioned iPhoneOS*.sdk directory or symlink
     local candidate
-    candidate="$(find "$bundle_dir" -maxdepth 6 -type d -name 'iPhoneOS.sdk' | head -n 1 || true)"
+    candidate="$(find "$bundle_dir" -maxdepth 6 \( -type d -o -type l \) -name 'iPhoneOS.sdk' | head -n 1 || true)"
     if [[ -z "$candidate" ]]; then
-        candidate="$(find "$bundle_dir" -maxdepth 6 -type d -name 'iPhoneOS*.sdk' | head -n 1 || true)"
+        candidate="$(find "$bundle_dir" -maxdepth 6 \( -type d -o -type l \) -name 'iPhoneOS*.sdk' | head -n 1 || true)"
     fi
 
     if [[ -n "$candidate" && -d "$candidate/usr/include" ]]; then
@@ -114,15 +114,20 @@ fi
 
 echo "==> Using iPhoneOS SDK: $IOS_SDK"
 echo "==> Using Zig: $("${ZIG_CMD[@]}" version)"
-echo "==> Cross-compiling libthedict for iOS (aarch64-ios, $OPTIMIZE)..."
+echo "==> Cross-compiling libthedict for iOS (aarch64-ios.17.0, $OPTIMIZE)..."
+
+cleanup() {
+    rm -rf "$BUILD_TMP"
+}
+trap cleanup EXIT
 
 rm -rf "$BUILD_TMP" "$XCFRAMEWORK_DIR"
 mkdir -p "$BUILD_TMP" "$OUT_DIR"
 
 (
     cd "$CORE_DIR"
-    "${ZIG_CMD[@]}" build \
-        -Dtarget=aarch64-ios \
+    "${ZIG_CMD[@]}" build lib \
+        -Dtarget=aarch64-ios.17.0 \
         -Doptimize="$OPTIMIZE" \
         --sysroot "$IOS_SDK" \
         --prefix "$BUILD_TMP/ios-arm64"

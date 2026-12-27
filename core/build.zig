@@ -83,7 +83,11 @@ pub fn build(b: *std.Build) void {
     });
     lib.installHeader(b.path("include/thedict.h"), "thedict.h");
     lib.installHeader(b.path("include/module.modulemap"), "module.modulemap");
-    b.installArtifact(lib);
+    const install_lib = b.addInstallArtifact(lib, .{});
+    b.getInstallStep().dependOn(&install_lib.step);
+
+    const lib_step = b.step("lib", "Install only libthedict and C headers (no CLI)");
+    lib_step.dependOn(&install_lib.step);
 
     // 2. CLI tool (`thedict`) for importing, searching, and previewing dictionaries
     const exe_mod = b.createModule(.{
