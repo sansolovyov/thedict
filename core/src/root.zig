@@ -19,6 +19,7 @@ test {
     _ = compress;
     _ = ripemd128;
     _ = text;
+    _ = fs_util;
     _ = dict_db;
     _ = render;
     _ = library;

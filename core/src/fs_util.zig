@@ -12,6 +12,7 @@ const c = struct {
     pub extern "c" fn unlink(path: [*:0]const u8) c_int;
     pub extern "c" fn rmdir(path: [*:0]const u8) c_int;
     pub extern "c" fn mkdir(path: [*:0]const u8, mode: u32) c_int;
+    pub extern "c" fn symlink(target: [*:0]const u8, linkpath: [*:0]const u8) c_int;
     pub extern "c" fn time(tloc: ?*i64) i64;
 };
 
@@ -80,15 +81,25 @@ pub const RelativeFile = struct {
     }
 };
 
-/// Recursively list all regular files under `root_dir`.
+pub const MAX_RECURSION_DEPTH: usize = 16;
+
+/// Recursively list all regular files under `root_dir`, bounded to `MAX_RECURSION_DEPTH`.
 /// Returns an empty slice if `root_dir` does not exist or cannot be opened as a directory.
 pub fn listFilesRecursive(allocator: Allocator, root_dir: []const u8) ![]RelativeFile {
+    return listFilesRecursiveMaxDepth(allocator, root_dir, MAX_RECURSION_DEPTH);
+}
+
+pub fn listFilesRecursiveMaxDepth(
+    allocator: Allocator,
+    root_dir: []const u8,
+    max_depth: usize,
+) ![]RelativeFile {
     var results: std.ArrayList(RelativeFile) = .empty;
     errdefer {
         for (results.items) |*item| item.deinit(allocator);
         results.deinit(allocator);
     }
-    try collectFilesRecursive(allocator, root_dir, "", &results);
+    try collectFilesRecursive(allocator, root_dir, "", &results, 0, max_depth);
     return try results.toOwnedSlice(allocator);
 }
 
@@ -97,7 +108,11 @@ fn collectFilesRecursive(
     dir_path: []const u8,
     rel_prefix: []const u8,
     results: *std.ArrayList(RelativeFile),
+    depth: usize,
+    max_depth: usize,
 ) !void {
+    if (depth > max_depth) return;
+
     const zdir = try dupeZ(allocator, dir_path);
     defer allocator.free(zdir);
 
@@ -123,7 +138,9 @@ fn collectFilesRecursive(
         defer allocator.free(zchild);
         if (std.c.opendir(zchild.ptr)) |sub| {
             _ = std.c.closedir(sub);
-            try collectFilesRecursive(allocator, child_full, child_rel, results);
+            if (depth < max_depth) {
+                try collectFilesRecursive(allocator, child_full, child_rel, results, depth + 1, max_depth);
+            }
         } else {
             try results.append(allocator, .{
                 .rel_path = try allocator.dupe(u8, child_rel),
@@ -206,4 +223,70 @@ pub fn replaceExtension(allocator: Allocator, path: []const u8, new_ext: []const
         return std.fmt.allocPrint(allocator, "{s}/{s}{s}", .{ d, stem, new_ext });
     }
     return std.fmt.allocPrint(allocator, "{s}{s}", .{ stem, new_ext });
+}
+
+test "listFilesRecursive enforces recursion depth cap and survives symlink loops" {
+    const gpa = std.testing.allocator;
+    const base_dir = "/tmp/thedict_fs_util_depth_test";
+    const d1 = base_dir ++ "/d1";
+    const d2 = d1 ++ "/d2";
+    const d3 = d2 ++ "/d3";
+    const f0 = base_dir ++ "/root.txt";
+    const f1 = d1 ++ "/l1.txt";
+    const f2 = d2 ++ "/l2.txt";
+    const f3 = d3 ++ "/l3.txt";
+    const loop_link = d1 ++ "/loop";
+
+    defer {
+        removeFile(gpa, loop_link);
+        removeFile(gpa, f3);
+        removeFile(gpa, f2);
+        removeFile(gpa, f1);
+        removeFile(gpa, f0);
+        removeDir(gpa, d3);
+        removeDir(gpa, d2);
+        removeDir(gpa, d1);
+        removeDir(gpa, base_dir);
+    }
+
+    try mkdirAll(gpa, d3);
+    try writeFile(gpa, f0, "0");
+    try writeFile(gpa, f1, "1");
+    try writeFile(gpa, f2, "2");
+    try writeFile(gpa, f3, "3");
+
+    // Depth cap of 1 should include root.txt (depth 0) and d1/l1.txt (depth 1),
+    // but exclude d1/d2/l2.txt (depth 2) and d1/d2/d3/l3.txt (depth 3).
+    {
+        const files = try listFilesRecursiveMaxDepth(gpa, base_dir, 1);
+        defer {
+            for (files) |*rf| rf.deinit(gpa);
+            gpa.free(files);
+        }
+        try std.testing.expectEqual(@as(usize, 2), files.len);
+        var saw_root = false;
+        var saw_l1 = false;
+        for (files) |rf| {
+            if (std.mem.eql(u8, rf.rel_path, "root.txt")) saw_root = true;
+            if (std.mem.eql(u8, rf.rel_path, "d1/l1.txt")) saw_l1 = true;
+            try std.testing.expect(std.mem.indexOf(u8, rf.rel_path, "l2.txt") == null);
+            try std.testing.expect(std.mem.indexOf(u8, rf.rel_path, "l3.txt") == null);
+        }
+        try std.testing.expect(saw_root);
+        try std.testing.expect(saw_l1);
+    }
+
+    // Add a cyclic symlink (d1/loop -> base_dir) and verify bounded traversal terminates cleanly.
+    const ztarget = try dupeZ(gpa, base_dir);
+    defer gpa.free(ztarget);
+    const zlink = try dupeZ(gpa, loop_link);
+    defer gpa.free(zlink);
+    try std.testing.expectEqual(@as(c_int, 0), c.symlink(ztarget.ptr, zlink.ptr));
+
+    const loop_files = try listFilesRecursiveMaxDepth(gpa, base_dir, 3);
+    defer {
+        for (loop_files) |*rf| rf.deinit(gpa);
+        gpa.free(loop_files);
+    }
+    try std.testing.expect(loop_files.len > 0);
 }

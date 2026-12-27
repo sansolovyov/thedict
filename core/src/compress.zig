@@ -5,10 +5,13 @@ const lzma2 = std.compress.lzma2;
 
 pub const Error = error{
     DecompressionFailed,
+    DecompressedTooLarge,
     CompressionFailed,
     CorruptLzoStream,
     OutOfMemory,
 };
+
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 
 /// Compress `input` into a zlib (RFC 1950) stream. Caller owns the returned slice.
 pub fn zlibCompress(allocator: Allocator, input: []const u8) Error![]u8 {
@@ -59,8 +62,15 @@ pub fn gzipCompress(allocator: Allocator, input: []const u8) Error![]u8 {
     return try out.toOwnedSlice();
 }
 
-/// Decompress a gzip (RFC 1952) or dictzip (`.dict.dz`) stream. Caller owns the returned slice.
+/// Decompress a gzip (RFC 1952) or dictzip (`.dict.dz`) stream with a default size limit.
+/// Caller owns the returned slice.
 pub fn gzipDecompress(allocator: Allocator, compressed: []const u8) Error![]u8 {
+    return gzipDecompressBounded(allocator, compressed, DEFAULT_MAX_DECOMPRESSED_BYTES);
+}
+
+/// Decompress a gzip (RFC 1952) or dictzip (`.dict.dz`) stream, rejecting outputs larger than `max_bytes`.
+/// Caller owns the returned slice.
+pub fn gzipDecompressBounded(allocator: Allocator, compressed: []const u8, max_bytes: usize) Error![]u8 {
     var in_reader: std.Io.Reader = .fixed(compressed);
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -69,7 +79,13 @@ pub fn gzipDecompress(allocator: Allocator, compressed: []const u8) Error![]u8 {
     defer allocator.free(window);
 
     var dec = flate.Decompress.init(&in_reader, .gzip, window);
-    _ = dec.reader.streamRemaining(&out.writer) catch return error.DecompressionFailed;
+    var chunk: [16 * 1024]u8 = undefined;
+    while (true) {
+        const n = dec.reader.readSliceShort(&chunk) catch return error.DecompressionFailed;
+        if (n == 0) break;
+        if (n > max_bytes - out.written().len) return error.DecompressedTooLarge;
+        out.writer.writeAll(chunk[0..n]) catch return error.OutOfMemory;
+    }
 
     return try out.toOwnedSlice();
 }
@@ -302,4 +318,31 @@ test "gzip compress and decompress round-trip" {
     const restored = try gzipDecompress(gpa, compressed);
     defer gpa.free(restored);
     try std.testing.expectEqualStrings(sample, restored);
+}
+
+test "gzipDecompressBounded enforces max_bytes limit" {
+    const gpa = std.testing.allocator;
+    const payload = try gpa.alloc(u8, 64 * 1024);
+    defer gpa.free(payload);
+    @memset(payload, 'A');
+
+    const compressed = try gzipCompress(gpa, payload);
+    defer gpa.free(compressed);
+    // Highly compressible payload: compressed size is tiny compared to 64 KiB
+    try std.testing.expect(compressed.len < 1024);
+
+    // Rejects when decompressed output exceeds max_bytes
+    try std.testing.expectError(
+        error.DecompressedTooLarge,
+        gzipDecompressBounded(gpa, compressed, 4096),
+    );
+    try std.testing.expectError(
+        error.DecompressedTooLarge,
+        gzipDecompressBounded(gpa, compressed, payload.len - 1),
+    );
+
+    // Succeeds when max_bytes matches exact decompressed length
+    const exact = try gzipDecompressBounded(gpa, compressed, payload.len);
+    defer gpa.free(exact);
+    try std.testing.expectEqualSlices(u8, payload, exact);
 }

@@ -151,7 +151,7 @@ fn loadCompanionFile(
     if (fs_util.fileExists(allocator, gz_path)) {
         const comp = try fs_util.readFileAlloc(allocator, gz_path, max_bytes);
         defer allocator.free(comp);
-        return try compress.gzipDecompress(allocator, comp);
+        return try compress.gzipDecompressBounded(allocator, comp, max_bytes);
     }
 
     return null;
@@ -186,18 +186,21 @@ fn parseIfo(allocator: Allocator, data: []const u8) !IfoMeta {
         const val = std.mem.trim(u8, line[eq + 1 ..], " \t");
 
         if (std.mem.eql(u8, key, "bookname")) {
+            const dec = try text.decodeXmlEntities(allocator, val);
+            defer allocator.free(dec);
+            const next = try text.stripHtmlTags(allocator, dec);
             allocator.free(bookname);
-            const dec = try text.decodeXmlEntities(allocator, val);
-            defer allocator.free(dec);
-            bookname = try text.stripHtmlTags(allocator, dec);
+            bookname = next;
         } else if (std.mem.eql(u8, key, "description")) {
-            allocator.free(description);
             const dec = try text.decodeXmlEntities(allocator, val);
             defer allocator.free(dec);
-            description = try text.stripHtmlTags(allocator, dec);
+            const next = try text.stripHtmlTags(allocator, dec);
+            allocator.free(description);
+            description = next;
         } else if (std.mem.eql(u8, key, "sametypesequence")) {
+            const next = try allocator.dupe(u8, val);
             allocator.free(sametypesequence);
-            sametypesequence = try allocator.dupe(u8, val);
+            sametypesequence = next;
         } else if (std.mem.eql(u8, key, "idxoffsetbits")) {
             if (std.mem.eql(u8, val, "64")) {
                 idxoffsetbits = 64;

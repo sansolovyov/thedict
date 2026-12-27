@@ -440,10 +440,19 @@ pub const Library = struct {
             const reader = &(d.reader orelse continue);
 
             const hits = try reader.searchPrefix(norm_q, eff_limit);
-            defer self.allocator.free(hits);
+            var transferred = false;
+            defer {
+                if (!transferred) {
+                    for (hits) |*h| @constCast(h).deinit(self.allocator);
+                }
+                self.allocator.free(hits);
+            }
+
+            try merged.ensureUnusedCapacity(self.allocator, hits.len);
+            transferred = true;
 
             for (hits) |h| {
-                try merged.append(self.allocator, .{
+                merged.appendAssumeCapacity(.{
                     .word = h.word,
                     .norm_key = h.norm_key,
                     .dict_id = d.record.id,
@@ -467,7 +476,16 @@ pub const Library = struct {
                 const reader = &(d.reader orelse continue);
 
                 const fb_hits = try reader.searchFallback(norm_q, fallback_limit);
-                defer self.allocator.free(fb_hits);
+                var transferred = false;
+                defer {
+                    if (!transferred) {
+                        for (fb_hits) |*h| @constCast(h).deinit(self.allocator);
+                    }
+                    self.allocator.free(fb_hits);
+                }
+
+                try merged.ensureUnusedCapacity(self.allocator, fb_hits.len);
+                transferred = true;
 
                 for (fb_hits) |h| {
                     var hit = h;
@@ -486,7 +504,7 @@ pub const Library = struct {
                         hit.deinit(self.allocator);
                         continue;
                     }
-                    try merged.append(self.allocator, .{
+                    merged.appendAssumeCapacity(.{
                         .word = hit.word,
                         .norm_key = hit.norm_key,
                         .dict_id = d.record.id,

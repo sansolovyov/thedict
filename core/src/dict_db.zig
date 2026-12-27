@@ -333,20 +333,25 @@ pub const Reader = struct {
             const k = stmt.columnText(0);
             const v = stmt.columnText(1);
             if (std.mem.eql(u8, k, "id")) {
+                const next = try self.allocator.dupe(u8, v);
                 self.allocator.free(id);
-                id = try self.allocator.dupe(u8, v);
+                id = next;
             } else if (std.mem.eql(u8, k, "title")) {
+                const next = try self.allocator.dupe(u8, v);
                 self.allocator.free(title);
-                title = try self.allocator.dupe(u8, v);
+                title = next;
             } else if (std.mem.eql(u8, k, "short_title")) {
+                const next = try self.allocator.dupe(u8, v);
                 self.allocator.free(short_title);
-                short_title = try self.allocator.dupe(u8, v);
+                short_title = next;
             } else if (std.mem.eql(u8, k, "description")) {
+                const next = try self.allocator.dupe(u8, v);
                 self.allocator.free(description);
-                description = try self.allocator.dupe(u8, v);
+                description = next;
             } else if (std.mem.eql(u8, k, "source_format")) {
+                const next = try self.allocator.dupe(u8, v);
                 self.allocator.free(source_format);
-                source_format = try self.allocator.dupe(u8, v);
+                source_format = next;
             } else if (std.mem.eql(u8, k, "entry_count")) {
                 entry_count = std.fmt.parseInt(i64, v, 10) catch 0;
             } else if (std.mem.eql(u8, k, "headword_count")) {
@@ -357,8 +362,9 @@ pub const Reader = struct {
         }
 
         if (short_title.len == 0) {
+            const next = try self.allocator.dupe(u8, title);
             self.allocator.free(short_title);
-            short_title = try self.allocator.dupe(u8, title);
+            short_title = next;
         }
 
         return .{

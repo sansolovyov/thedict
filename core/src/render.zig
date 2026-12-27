@@ -270,7 +270,7 @@ fn cleanBodyHtml(
 
     var i: usize = 0;
     while (i < html.len) {
-        if (html[i] == '<') {
+        if (html[i] == '<' and i + 1 < html.len and isTagStartChar(html[i + 1])) {
             // Preserve HTML comments verbatim
             if (std.mem.startsWith(u8, html[i..], "<!--")) {
                 const end_comment = std.mem.indexOfPos(u8, html, i + 4, "-->") orelse html.len;
@@ -388,7 +388,9 @@ fn rewriteTagAttributes(
             if (i < tag.len) i += 1;
         } else {
             val_start = i;
-            while (i < tag.len and !isHtmlSpace(tag[i])) : (i += 1) {}
+            while (i < tag.len and !isHtmlSpace(tag[i])) : (i += 1) {
+                if (tag[i] == '/' and i + 1 == tag.len) break;
+            }
             val_end = i;
         }
 
@@ -579,6 +581,10 @@ fn hasResourceExtension(url: []const u8) bool {
     return false;
 }
 
+fn isTagStartChar(c: u8) bool {
+    return std.ascii.isAlphabetic(c) or c == '/' or c == '!' or c == '?';
+}
+
 fn isHtmlSpace(c: u8) bool {
     return c == ' ' or c == '\t' or c == '\r' or c == '\n';
 }
@@ -657,4 +663,22 @@ test "renderDocument rewrites relative image, audio, and font URLs to thedict-re
     try std.testing.expect(std.mem.indexOf(u8, html, "url(\"thedict-res://oxford-en/icons/star.png\")") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "url(\"https://cdn.example.com/bg.png\")") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "url(data:image/svg+xml;base64,BBB=)") != null);
+}
+
+test "cleanBodyHtml handles unescaped < with apostrophe before <img> and self-closing unquoted src" {
+    const gpa = std.testing.allocator;
+
+    const with_lt = try cleanBodyHtml(gpa, "<p>a < b; it's <img src=\"x.png\"></p>", "demo", false);
+    defer gpa.free(with_lt);
+    try std.testing.expectEqualStrings(
+        "<p>a < b; it's <img src=\"thedict-res://demo/x.png\"></p>",
+        with_lt,
+    );
+
+    const self_closing = try cleanBodyHtml(gpa, "<img src=diagram.png/><img src=images/chart.png/>", "demo", false);
+    defer gpa.free(self_closing);
+    try std.testing.expectEqualStrings(
+        "<img src=thedict-res://demo/diagram.png/><img src=thedict-res://demo/images/chart.png/>",
+        self_closing,
+    );
 }
