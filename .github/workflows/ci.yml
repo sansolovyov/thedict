@@ -75,6 +75,62 @@ jobs:
           /tmp/thedict_c11_smoke
           rm -rf /tmp/thedict_c11_smoke /tmp/thedict_c11_smoke.c /tmp/thedict-c11-smoke
 
+      - name: Upload Linux core artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: thedict-core-linux-x86_64
+          path: core/zig-out/
+          if-no-files-found: error
+
+  ios-macos:
+    name: iOS App & XCFramework (macOS, no secrets)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig via mise
+        uses: jdx/mise-action@v2
+
+      - name: Cache Zig global & local caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            core/.zig-cache
+          key: zig-ios-macos-${{ runner.os }}-${{ hashFiles('mise.toml', 'core/build.zig', 'core/build.zig.zon', 'core/vendor/sqlite/sqlite3.c') }}
+          restore-keys: |
+            zig-ios-macos-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
+            zig-ios-macos-${{ runner.os }}-
+
+      - name: Build TheDictCore.xcframework (iOS, Simulator, macOS)
+        run: ./apple/scripts/build-xcframework.sh
+
+      - name: Install xtool
+        run: |
+          brew install xtool-org/tap/xtool
+          xtool --version
+
+      - name: Build unsigned iOS IPA with xtool
+        working-directory: apple
+        run: |
+          xtool dev build --configuration release --ipa
+          ls -lh xtool/
+
+      - name: Upload TheDictCore.xcframework
+        uses: actions/upload-artifact@v4
+        with:
+          name: TheDictCore-xcframework
+          path: apple/Frameworks/TheDictCore.xcframework
+          if-no-files-found: error
+
+      - name: Upload unsigned iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: TheDictApp-ios-unsigned
+          path: apple/xtool/*.ipa
+          if-no-files-found: error
+
   ios-linux:
     name: iOS App via xtool (Linux)
     runs-on: ubuntu-latest
