@@ -127,6 +127,32 @@ pub fn importToDictDb(
         try writer.addResource(rf.rel_path, null, res_data);
     }
 
+    // Optional sibling `<stem>.css` next to `.ifo` (e.g. Webster's 1913 StarDict)
+    const sibling_css = try fs_util.replaceExtension(allocator, ifo_path, ".css");
+    defer allocator.free(sibling_css);
+    if (fs_util.fileExists(allocator, sibling_css)) {
+        if (fs_util.readFileAlloc(allocator, sibling_css, 4 * 1024 * 1024)) |css_data| {
+            defer allocator.free(css_data);
+            try writer.addResource(std.fs.path.basename(sibling_css), "text/css", css_data);
+        } else |_| {}
+    }
+
+    // Fallback: common generic sibling stylesheet names if no CSS was imported yet
+    if (!writer.has_css) {
+        const fallback_names = [_][]const u8{ "article-style.css", "style.css" };
+        for (fallback_names) |name| {
+            const candidate = try fs_util.joinPath(allocator, base_dir, name);
+            defer allocator.free(candidate);
+            if (fs_util.fileExists(allocator, candidate)) {
+                if (fs_util.readFileAlloc(allocator, candidate, 4 * 1024 * 1024)) |css_data| {
+                    defer allocator.free(css_data);
+                    try writer.addResource(name, "text/css", css_data);
+                    break;
+                } else |_| {}
+            }
+        }
+    }
+
     const fallback_title = fs_util.fileStem(ifo_path);
     const title = if (ifo.bookname.len > 0) ifo.bookname else fallback_title;
     const short_title = text.makeShortTitle(title, 24);
@@ -782,4 +808,66 @@ test "stardict importer handles 64-bit .idx, .dict.dz (dictzip), .syn, and XDXF"
     defer art.deinit(gpa);
     try std.testing.expect(std.mem.indexOf(u8, art.html, "<a href=\"entry://luck\">luck</a>") != null);
     try std.testing.expect(std.mem.indexOf(u8, art.html, "<div class=\"sd-hw\">Serendipity</div>") != null);
+}
+
+test "stardict importer auto-detects sibling <stem>.css next to .ifo" {
+    const gpa = std.testing.allocator;
+    const base_dir = "/tmp/thedict_stardict_css_test";
+    const ifo_path = base_dir ++ "/webster1913.ifo";
+    const idx_path = base_dir ++ "/webster1913.idx";
+    const dict_path = base_dir ++ "/webster1913.dict";
+    const css_path = base_dir ++ "/webster1913.css";
+    const out_db = base_dir ++ "/webster1913.thedict";
+
+    defer {
+        fs_util.removeFile(gpa, ifo_path);
+        fs_util.removeFile(gpa, idx_path);
+        fs_util.removeFile(gpa, dict_path);
+        fs_util.removeFile(gpa, css_path);
+        fs_util.removeFile(gpa, out_db);
+        fs_util.removeDir(gpa, base_dir);
+    }
+
+    try fs_util.mkdirAll(gpa, base_dir);
+
+    const rec = "<div class=\"hw\">Webster</div><p>A dictionary.</p>";
+    var idx_buf: std.ArrayList(u8) = .empty;
+    defer idx_buf.deinit(gpa);
+    try idx_buf.appendSlice(gpa, "Webster");
+    try idx_buf.append(gpa, 0);
+    try appendBe32(&idx_buf, gpa, 0);
+    try appendBe32(&idx_buf, gpa, @intCast(rec.len));
+
+    const ifo_text = try std.fmt.allocPrint(
+        gpa,
+        \\StarDict's dict ifo file
+        \\version=2.4.2
+        \\wordcount=1
+        \\idxfilesize={d}
+        \\bookname=Webster 1913
+        \\sametypesequence=h
+        \\
+    ,
+        .{idx_buf.items.len},
+    );
+    defer gpa.free(ifo_text);
+
+    const css_body = ".hw { font-family: Georgia, serif; font-size: 1.4em; }\n";
+    try fs_util.writeFile(gpa, ifo_path, ifo_text);
+    try fs_util.writeFile(gpa, idx_path, idx_buf.items);
+    try fs_util.writeFile(gpa, dict_path, rec);
+    try fs_util.writeFile(gpa, css_path, css_body);
+
+    try importToDictDb(gpa, ifo_path, "webster1913", out_db);
+
+    var r = try dict_db.Reader.open(gpa, out_db);
+    defer r.close();
+
+    var meta = try r.readMeta();
+    defer meta.deinit(gpa);
+    try std.testing.expect(meta.has_css);
+
+    const combined_css = try r.getAllCss();
+    defer gpa.free(combined_css);
+    try std.testing.expect(std.mem.indexOf(u8, combined_css, ".hw { font-family: Georgia, serif;") != null);
 }
