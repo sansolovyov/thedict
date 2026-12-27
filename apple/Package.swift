@@ -10,9 +10,12 @@ let package = Package(
     products: [
         .library(name: "TheDictCore", targets: ["TheDictCore"]),
         .library(name: "TheDictUI", targets: ["TheDictUI"]),
+        .library(name: "TheDictApp", targets: ["TheDictApp"]),
     ],
     targets: [
-        // Binary XCFramework built by `apple/scripts/build-xcframework.sh` from `../core`
+        // Binary XCFramework built from `../core` by:
+        // - macOS: `apple/scripts/build-xcframework.sh`
+        // - Linux: `apple/scripts/build-ios-linux.sh` (using xtool's Darwin Swift SDK)
         .binaryTarget(
             name: "CTheDict",
             path: "Frameworks/TheDictCore.xcframework"
@@ -24,6 +27,10 @@ let package = Package(
         .target(
             name: "TheDictUI",
             dependencies: ["TheDictCore"]
+        ),
+        .target(
+            name: "TheDictApp",
+            dependencies: ["TheDictUI"]
         ),
     ]
 )

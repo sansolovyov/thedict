@@ -1,0 +1,165 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Zig Core & C11 ABI (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install toolchain via mise (Zig 0.17.1)
+        uses: jdx/mise-action@v2
+
+      - name: Verify Zig version
+        run: zig version
+
+      - name: Cache Zig global & local caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            core/.zig-cache
+          key: zig-core-${{ runner.os }}-${{ hashFiles('mise.toml', 'core/build.zig', 'core/build.zig.zon', 'core/vendor/sqlite/sqlite3.c') }}
+          restore-keys: |
+            zig-core-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
+            zig-core-${{ runner.os }}-
+
+      - name: Run Zig unit tests
+        working-directory: core
+        run: zig build test
+
+      - name: Build ReleaseFast library and CLI
+        working-directory: core
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Verify self-contained archive symbols
+        run: |
+          nm -g core/zig-out/lib/libthedict.a | grep -E ' T _?(thedict_open|sqlite3_open_v2)$'
+
+      - name: Run C11 ABI smoke test
+        run: |
+          cat <<'EOF' > /tmp/thedict_c11_smoke.c
+          #include "thedict.h"
+          #include <assert.h>
+          #include <stdio.h>
+
+          int main(void) {
+              char *err = NULL;
+              TheDictLibrary *lib = thedict_open("/tmp/thedict-c11-smoke", &err);
+              assert(lib != NULL && err == NULL);
+              char *dicts = thedict_list_dictionaries(lib, &err);
+              assert(dicts != NULL && err == NULL);
+              thedict_free_string(dicts);
+              thedict_close(lib);
+              return 0;
+          }
+          EOF
+          cc -std=c11 -Wall -Wextra -Werror \
+            -Icore/zig-out/include /tmp/thedict_c11_smoke.c \
+            core/zig-out/lib/libthedict.a -lpthread -ldl -lm \
+            -o /tmp/thedict_c11_smoke
+          /tmp/thedict_c11_smoke
+          rm -rf /tmp/thedict_c11_smoke /tmp/thedict_c11_smoke.c /tmp/thedict-c11-smoke
+
+  ios-linux:
+    name: iOS App via xtool (Linux)
+    runs-on: ubuntu-latest
+    env:
+      # Extract AppImage on the fly so xtool works without FUSE on CI runners.
+      APPIMAGE_EXTRACT_AND_RUN: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig via mise
+        uses: jdx/mise-action@v2
+
+      - name: Cache Zig global & local caches
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zig
+            core/.zig-cache
+          key: zig-ios-linux-${{ runner.os }}-${{ hashFiles('mise.toml', 'core/build.zig', 'core/build.zig.zon', 'core/vendor/sqlite/sqlite3.c') }}
+          restore-keys: |
+            zig-ios-linux-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
+            zig-ios-linux-${{ runner.os }}-
+
+      - name: Install Swift toolchain
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.0"
+
+      - name: Install xtool (Linux AppImage)
+        run: |
+          curl -fL \
+            "https://github.com/xtool-org/xtool/releases/latest/download/xtool-$(uname -m).AppImage" \
+            -o /tmp/xtool.AppImage
+          chmod +x /tmp/xtool.AppImage
+          sudo mv /tmp/xtool.AppImage /usr/local/bin/xtool
+          xtool --help
+
+      - name: Validate iOS Linux build script syntax
+        run: bash -n apple/scripts/build-ios-linux.sh
+
+      # Full Linux-to-iOS compilation requires Apple's Darwin Swift SDK
+      # (`darwin.artifactbundle`), which cannot be redistributed publicly.
+      # Configure the `DARWIN_SDK_URL` repository secret (pointing to a
+      # `.tar.gz` archive of `~/.swiftpm/swift-sdks/darwin.artifactbundle`,
+      # plus optional `DARWIN_SDK_AUTH_HEADER`) to activate the steps below.
+      # See apple/README.md for one-time provisioning instructions.
+      - name: Check Darwin Swift SDK secret availability
+        id: sdk_check
+        env:
+          DARWIN_SDK_URL: ${{ secrets.DARWIN_SDK_URL }}
+        run: |
+          if [[ -n "$DARWIN_SDK_URL" ]]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=Darwin Swift SDK not configured::Set the DARWIN_SDK_URL secret (see apple/README.md) to enable Linux-to-iOS Zig cross-compilation and xtool dev build in CI."
+          fi
+
+      - name: Cache Darwin Swift SDK
+        if: steps.sdk_check.outputs.available == 'true'
+        id: sdk_cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.swiftpm/swift-sdks/darwin.artifactbundle
+          key: darwin-swift-sdk-v1
+
+      - name: Provision Darwin Swift SDK
+        if: steps.sdk_check.outputs.available == 'true' && steps.sdk_cache.outputs.cache-hit != 'true'
+        env:
+          DARWIN_SDK_URL: ${{ secrets.DARWIN_SDK_URL }}
+          DARWIN_SDK_AUTH_HEADER: ${{ secrets.DARWIN_SDK_AUTH_HEADER }}
+        run: |
+          mkdir -p "$HOME/.swiftpm/swift-sdks"
+          if [[ -n "$DARWIN_SDK_AUTH_HEADER" ]]; then
+            curl -fL -H "$DARWIN_SDK_AUTH_HEADER" "$DARWIN_SDK_URL" -o /tmp/darwin-sdk.tar.gz
+          else
+            curl -fL "$DARWIN_SDK_URL" -o /tmp/darwin-sdk.tar.gz
+          fi
+          tar -xzf /tmp/darwin-sdk.tar.gz -C "$HOME/.swiftpm/swift-sdks"
+          rm -f /tmp/darwin-sdk.tar.gz
+          swift sdk list
+
+      - name: Cross-compile libthedict.a for aarch64-ios & package XCFramework
+        if: steps.sdk_check.outputs.available == 'true'
+        run: ./apple/scripts/build-ios-linux.sh
+
+      - name: Build iOS app with xtool
+        if: steps.sdk_check.outputs.available == 'true'
+        working-directory: apple
+        run: xtool dev build
