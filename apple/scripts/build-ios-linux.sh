@@ -124,11 +124,23 @@ trap cleanup EXIT
 rm -rf "$BUILD_TMP" "$XCFRAMEWORK_DIR"
 mkdir -p "$BUILD_TMP" "$OUT_DIR"
 
+LIBC_FILE="$BUILD_TMP/ios-libc.txt"
+cat <<EOF > "$LIBC_FILE"
+include_dir=${IOS_SDK}/usr/include
+sys_include_dir=${IOS_SDK}/usr/include
+cc_dir=
+crt_dir=${IOS_SDK}/usr/lib
+msvc_lib_dir=
+kernel32_lib_dir=
+darwin_sdk_dir=${IOS_SDK}
+EOF
+
 (
     cd "$CORE_DIR"
     "${ZIG_CMD[@]}" build lib \
         -Dtarget=aarch64-ios.17.0 \
         -Doptimize="$OPTIMIZE" \
+        --libc "$LIBC_FILE" \
         --sysroot "$IOS_SDK" \
         --prefix "$BUILD_TMP/ios-arm64"
 )

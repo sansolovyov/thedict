@@ -28,11 +28,17 @@ sudo mv xtool /usr/local/bin/xtool
 
 ### 2. Provision the Darwin Swift SDK (one-time)
 
-Download an official Apple `Xcode.xip` archive and run:
+Download an official Apple `Xcode.xip` archive and install the Darwin Swift SDK:
 
 ```bash
+# Headless / build-only (no Apple ID required):
+xtool sdk install /path/to/Xcode.xip --slim
+
+# Or interactive full setup (includes Apple ID sign-in for device deployment):
 xtool setup
 ```
+
+> **Note:** On Linux hosts without FUSE (including containers and CI), prefix `xtool` commands with `APPIMAGE_EXTRACT_AND_RUN=1`.
 
 This extracts the Darwin platform SDKs (including `iPhoneOS.sdk`) into `~/.swiftpm/swift-sdks/darwin.artifactbundle` and registers the `darwin` Swift SDK (`swift sdk list`).
 

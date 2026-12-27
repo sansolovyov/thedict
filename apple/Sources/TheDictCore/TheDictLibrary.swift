@@ -3,8 +3,14 @@ import CTheDict
 
 /// Thread-safe Swift actor wrapping the Zig `libthedict` C ABI.
 public actor TheDictLibrary {
-    private let handle: OpaquePointer
+    private struct HandleBox: @unchecked Sendable {
+        let rawValue: OpaquePointer
+    }
+
+    private let handleBox: HandleBox
     private let decoder = JSONDecoder()
+
+    private var handle: OpaquePointer { handleBox.rawValue }
 
     public init(dataDirectory: URL) throws {
         var errPtr: UnsafeMutablePointer<CChar>?
@@ -14,11 +20,11 @@ public actor TheDictLibrary {
             let msg = Self.consumeString(errPtr) ?? "Failed to open dictionary library"
             throw TheDictError(msg)
         }
-        self.handle = ptr
+        self.handleBox = HandleBox(rawValue: ptr)
     }
 
     deinit {
-        thedict_close(handle)
+        thedict_close(handleBox.rawValue)
     }
 
     // MARK: - Dictionaries
@@ -161,6 +167,14 @@ public actor TheDictLibrary {
     /// Fetch a binary resource (image, audio, font, stylesheet) stored inside a dictionary.
     /// Returns `nil` if the resource does not exist.
     public func getResource(dictId: String, path: String) throws -> DictionaryResource? {
+        try Self.fetchResource(handle: handleBox, dictId: dictId, path: path)
+    }
+
+    nonisolated private static func fetchResource(
+        handle: HandleBox,
+        dictId: String,
+        path: String
+    ) throws -> DictionaryResource? {
         var dataPtr: UnsafeMutablePointer<UInt8>?
         var dataLen: Int = 0
         var mimePtr: UnsafeMutablePointer<CChar>?
@@ -168,21 +182,21 @@ public actor TheDictLibrary {
 
         let rc = dictId.withCString { id in
             path.withCString { resPath in
-                thedict_get_resource(handle, id, resPath, &dataPtr, &dataLen, &mimePtr, &errPtr)
+                thedict_get_resource(handle.rawValue, id, resPath, &dataPtr, &dataLen, &mimePtr, &errPtr)
             }
         }
 
         if rc == 1 {
             if let dataPtr { thedict_free_bytes(dataPtr, dataLen) }
-            _ = Self.consumeString(mimePtr)
-            _ = Self.consumeString(errPtr)
+            _ = consumeString(mimePtr)
+            _ = consumeString(errPtr)
             return nil
         }
 
         if rc != 0 {
             if let dataPtr { thedict_free_bytes(dataPtr, dataLen) }
-            _ = Self.consumeString(mimePtr)
-            throw TheDictError(Self.consumeString(errPtr) ?? "Failed to fetch resource '\(path)'")
+            _ = consumeString(mimePtr)
+            throw TheDictError(consumeString(errPtr) ?? "Failed to fetch resource '\(path)'")
         }
 
         defer {
@@ -190,8 +204,8 @@ public actor TheDictLibrary {
                 thedict_free_bytes(dataPtr, dataLen)
             }
         }
-        _ = Self.consumeString(errPtr)
-        let mimeType = Self.consumeString(mimePtr) ?? "application/octet-stream"
+        _ = consumeString(errPtr)
+        let mimeType = consumeString(mimePtr) ?? "application/octet-stream"
         let data: Data
         if let dataPtr, dataLen > 0 {
             data = Data(bytes: dataPtr, count: dataLen)
@@ -228,16 +242,25 @@ public actor TheDictLibrary {
 
     @discardableResult
     public func toggleBookmark(word: String, dictId: String = "", snippet: String = "") throws -> Bool {
+        try Self.performToggleBookmark(handle: handleBox, word: word, dictId: dictId, snippet: snippet)
+    }
+
+    nonisolated private static func performToggleBookmark(
+        handle: HandleBox,
+        word: String,
+        dictId: String,
+        snippet: String
+    ) throws -> Bool {
         var errPtr: UnsafeMutablePointer<CChar>?
         let rc = word.withCString { w in
             dictId.withCString { d in
                 snippet.withCString { s in
-                    thedict_toggle_bookmark(handle, w, d, s, &errPtr)
+                    thedict_toggle_bookmark(handle.rawValue, w, d, s, &errPtr)
                 }
             }
         }
         if rc < 0 {
-            throw TheDictError(Self.consumeString(errPtr) ?? "Failed to toggle bookmark")
+            throw TheDictError(consumeString(errPtr) ?? "Failed to toggle bookmark")
         }
         return rc != 0
     }

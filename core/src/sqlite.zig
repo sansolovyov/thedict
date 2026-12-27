@@ -12,7 +12,10 @@ pub const SQLITE_OPEN_FULLMUTEX: c_int = 0x00010000;
 
 pub const SQLITE_NULL: c_int = 5;
 
-const DestructorFn = ?*const fn (?*anyopaque) callconv(.c) void;
+// Use an opaque pointer (1-byte aligned) rather than a function pointer because
+// SQLITE_TRANSIENT is sentinel `(void(*)(void*))-1`, which violates function
+// pointer alignment on aarch64.
+const DestructorFn = ?*const anyopaque;
 const SQLITE_TRANSIENT: DestructorFn = @ptrFromInt(std.math.maxInt(usize));
 
 pub const sqlite3 = opaque {};
