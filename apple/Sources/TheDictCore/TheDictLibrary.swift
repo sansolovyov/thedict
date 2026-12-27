@@ -30,18 +30,20 @@ public actor TheDictLibrary {
     // MARK: - Dictionaries
 
     public func listDictionaries() throws -> [DictionaryInfo] {
-        let json = try callString { err in
-            thedict_list_dictionaries(handle, &err)
+        let h = handle
+        let json = try Self.callString { err in
+            thedict_list_dictionaries(h, &err)
         }
         return try decode([DictionaryInfo].self, from: json)
     }
 
     public func importMdict(mdxURL: URL, mddURL: URL? = nil, cssURL: URL? = nil) throws -> DictionaryInfo {
+        let h = handle
         let json = try mdxURL.path.withCString { mdx in
-            try withOptionalCString(mddURL?.path) { mdd in
-                try withOptionalCString(cssURL?.path) { css in
-                    try callString { err in
-                        thedict_import_mdict(handle, mdx, mdd, css, &err)
+            try Self.withOptionalCString(mddURL?.path) { mdd in
+                try Self.withOptionalCString(cssURL?.path) { css in
+                    try Self.callString { err in
+                        thedict_import_mdict(h, mdx, mdd, css, &err)
                     }
                 }
             }
@@ -50,9 +52,10 @@ public actor TheDictLibrary {
     }
 
     public func importSlob(url: URL) throws -> DictionaryInfo {
+        let h = handle
         let json = try url.path.withCString { path in
-            try callString { err in
-                thedict_import_slob(handle, path, &err)
+            try Self.callString { err in
+                thedict_import_slob(h, path, &err)
             }
         }
         return try decode(DictionaryInfo.self, from: json)
@@ -63,55 +66,61 @@ public actor TheDictLibrary {
     }
 
     public func importStardict(ifoPath: String) throws -> DictionaryInfo {
+        let h = handle
         let json = try ifoPath.withCString { path in
-            try callString { err in
-                thedict_import_stardict(handle, path, &err)
+            try Self.callString { err in
+                thedict_import_stardict(h, path, &err)
             }
         }
         return try decode(DictionaryInfo.self, from: json)
     }
 
     public func attachDictionary(url: URL) throws -> DictionaryInfo {
+        let h = handle
         let json = try url.path.withCString { path in
-            try callString { err in
-                thedict_attach_dict(handle, path, &err)
+            try Self.callString { err in
+                thedict_attach_dict(h, path, &err)
             }
         }
         return try decode(DictionaryInfo.self, from: json)
     }
 
     public func setEnabled(_ enabled: Bool, dictId: String) throws {
+        let h = handle
         try dictId.withCString { id in
-            try callStatus { err in
-                thedict_set_dictionary_enabled(handle, id, enabled ? 1 : 0, &err)
+            try Self.callStatus { err in
+                thedict_set_dictionary_enabled(h, id, enabled ? 1 : 0, &err)
             }
         }
     }
 
     public func setCssMode(_ mode: TheDictCssMode, dictId: String) throws {
+        let h = handle
         try dictId.withCString { id in
-            try callStatus { err in
-                thedict_set_dictionary_css_mode(handle, id, mode.rawValue, &err)
+            try Self.callStatus { err in
+                thedict_set_dictionary_css_mode(h, id, mode.rawValue, &err)
             }
         }
     }
 
     public func setOrder(_ dictIds: [String]) throws {
         guard !dictIds.isEmpty else { return }
+        let h = handle
         let cStrings = dictIds.map { strdup($0) }
         defer { cStrings.forEach { free($0) } }
         let constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
         try constPtrs.withUnsafeBufferPointer { buf in
-            try callStatus { err in
-                thedict_set_dictionary_order(handle, buf.baseAddress, buf.count, &err)
+            try Self.callStatus { err in
+                thedict_set_dictionary_order(h, buf.baseAddress, buf.count, &err)
             }
         }
     }
 
     public func removeDictionary(dictId: String, deleteFile: Bool = true) throws {
+        let h = handle
         try dictId.withCString { id in
-            try callStatus { err in
-                thedict_remove_dictionary(handle, id, deleteFile ? 1 : 0, &err)
+            try Self.callStatus { err in
+                thedict_remove_dictionary(h, id, deleteFile ? 1 : 0, &err)
             }
         }
     }
@@ -119,10 +128,11 @@ public actor TheDictLibrary {
     // MARK: - Search & Lookup
 
     public func search(query: String, dictId: String? = nil, limit: UInt32 = 40) throws -> [SearchHit] {
+        let h = handle
         let json = try query.withCString { q in
-            try withOptionalCString(dictId) { filter in
-                try callString { err in
-                    thedict_search(handle, q, filter, limit, &err)
+            try Self.withOptionalCString(dictId) { filter in
+                try Self.callString { err in
+                    thedict_search(h, q, filter, limit, &err)
                 }
             }
         }
@@ -135,10 +145,11 @@ public actor TheDictLibrary {
         theme: TheDictTheme = .light,
         fontScale: Float = 1.0
     ) throws -> LookupResult {
+        let h = handle
         let json = try query.withCString { q in
-            try withOptionalCString(dictId) { filter in
-                try callString { err in
-                    thedict_lookup_html(handle, q, filter, theme.rawValue, fontScale, &err)
+            try Self.withOptionalCString(dictId) { filter in
+                try Self.callString { err in
+                    thedict_lookup_html(h, q, filter, theme.rawValue, fontScale, &err)
                 }
             }
         }
@@ -152,10 +163,11 @@ public actor TheDictLibrary {
         theme: TheDictTheme = .light,
         fontScale: Float = 1.0
     ) throws -> LookupResult {
+        let h = handle
         let json = try dictId.withCString { id in
             try headword.withCString { hw in
-                try callString { err in
-                    thedict_render_article_html(handle, id, articleId, hw, theme.rawValue, fontScale, &err)
+                try Self.callString { err in
+                    thedict_render_article_html(h, id, articleId, hw, theme.rawValue, fontScale, &err)
                 }
             }
         }
@@ -218,25 +230,28 @@ public actor TheDictLibrary {
     // MARK: - History & Bookmarks
 
     public func addHistory(word: String, dictId: String = "") throws {
+        let h = handle
         try word.withCString { w in
             try dictId.withCString { d in
-                try callStatus { err in
-                    thedict_add_history(handle, w, d, &err)
+                try Self.callStatus { err in
+                    thedict_add_history(h, w, d, &err)
                 }
             }
         }
     }
 
     public func listHistory(limit: UInt32 = 50) throws -> [HistoryItem] {
-        let json = try callString { err in
-            thedict_list_history(handle, limit, &err)
+        let h = handle
+        let json = try Self.callString { err in
+            thedict_list_history(h, limit, &err)
         }
         return try decode([HistoryItem].self, from: json)
     }
 
     public func clearHistory() throws {
-        try callStatus { err in
-            thedict_clear_history(handle, &err)
+        let h = handle
+        try Self.callStatus { err in
+            thedict_clear_history(h, &err)
         }
     }
 
@@ -266,27 +281,28 @@ public actor TheDictLibrary {
     }
 
     public func listBookmarks(limit: UInt32 = 200) throws -> [BookmarkItem] {
-        let json = try callString { err in
-            thedict_list_bookmarks(handle, limit, &err)
+        let h = handle
+        let json = try Self.callString { err in
+            thedict_list_bookmarks(h, limit, &err)
         }
         return try decode([BookmarkItem].self, from: json)
     }
 
     // MARK: - FFI Helpers
 
-    private func callString(_ body: (inout UnsafeMutablePointer<CChar>?) -> UnsafeMutablePointer<CChar>?) throws -> String {
+    nonisolated private static func callString(_ body: (inout UnsafeMutablePointer<CChar>?) -> UnsafeMutablePointer<CChar>?) throws -> String {
         var errPtr: UnsafeMutablePointer<CChar>?
         guard let resPtr = body(&errPtr) else {
-            throw TheDictError(Self.consumeString(errPtr) ?? "Unknown libthedict error")
+            throw TheDictError(consumeString(errPtr) ?? "Unknown libthedict error")
         }
-        return Self.consumeString(resPtr) ?? ""
+        return consumeString(resPtr) ?? ""
     }
 
-    private func callStatus(_ body: (inout UnsafeMutablePointer<CChar>?) -> Int32) throws {
+    nonisolated private static func callStatus(_ body: (inout UnsafeMutablePointer<CChar>?) -> Int32) throws {
         var errPtr: UnsafeMutablePointer<CChar>?
         let rc = body(&errPtr)
         if rc != 0 {
-            throw TheDictError(Self.consumeString(errPtr) ?? "libthedict returned status \(rc)")
+            throw TheDictError(consumeString(errPtr) ?? "libthedict returned status \(rc)")
         }
     }
 
@@ -297,13 +313,13 @@ public actor TheDictLibrary {
         return try decoder.decode(type, from: data)
     }
 
-    private static func consumeString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {
+    nonisolated private static func consumeString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {
         guard let ptr else { return nil }
         defer { thedict_free_string(ptr) }
         return String(cString: ptr)
     }
 
-    private func withOptionalCString<R>(_ str: String?, _ body: (UnsafePointer<CChar>?) throws -> R) rethrows -> R {
+    nonisolated private static func withOptionalCString<R>(_ str: String?, _ body: (UnsafePointer<CChar>?) throws -> R) rethrows -> R {
         if let str {
             return try str.withCString { try body($0) }
         }
