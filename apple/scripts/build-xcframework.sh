@@ -33,6 +33,9 @@ EOF
     echo "==> Building libthedict for ${name} (${target})..."
     (cd "$CORE_DIR" && zig build lib -Dtarget="$target" -Doptimize=ReleaseFast \
         --libc "$libc_file" --sysroot "$sdk" --prefix "$BUILD_TMP/$name")
+    if command -v ranlib >/dev/null 2>&1; then
+        ranlib "$BUILD_TMP/$name/lib/libthedict.a"
+    fi
 }
 
 IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"

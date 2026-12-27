@@ -104,7 +104,13 @@ jobs:
             zig-ios-macos-${{ runner.os }}-
 
       - name: Build TheDictCore.xcframework (iOS, Simulator, macOS)
-        run: ./apple/scripts/build-xcframework.sh
+        run: |
+          set -o pipefail
+          if ! ./apple/scripts/build-xcframework.sh 2>&1 | tee /tmp/xcf.log; then
+            err="$(tail -n 20 /tmp/xcf.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=build-xcframework.sh failed::${err}"
+            exit 1
+          fi
 
       - name: Install xtool
         run: |
@@ -114,7 +120,12 @@ jobs:
       - name: Build unsigned iOS IPA with xtool
         working-directory: apple
         run: |
-          xtool dev build --configuration release --ipa
+          set -o pipefail
+          if ! xtool dev build --configuration release --ipa 2>&1 | tee /tmp/xtool.log; then
+            err="$(tail -n 20 /tmp/xtool.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=xtool dev build failed::${err}"
+            exit 1
+          fi
           ls -lh xtool/
 
       - name: Upload TheDictCore.xcframework
