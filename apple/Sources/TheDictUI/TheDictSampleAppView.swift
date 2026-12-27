@@ -1,6 +1,5 @@
 import SwiftUI
 import TheDictCore
-import TheDictUI
 
 /// Example SwiftUI App entry point for iOS and macOS.
 public struct TheDictSampleAppView: View {

@@ -52,6 +52,19 @@ public actor TheDictLibrary {
         return try decode(DictionaryInfo.self, from: json)
     }
 
+    public func importStardict(ifoURL: URL) throws -> DictionaryInfo {
+        try importStardict(ifoPath: ifoURL.path)
+    }
+
+    public func importStardict(ifoPath: String) throws -> DictionaryInfo {
+        let json = try ifoPath.withCString { path in
+            try callString { err in
+                thedict_import_stardict(handle, path, &err)
+            }
+        }
+        return try decode(DictionaryInfo.self, from: json)
+    }
+
     public func attachDictionary(url: URL) throws -> DictionaryInfo {
         let json = try url.path.withCString { path in
             try callString { err in
@@ -78,6 +91,7 @@ public actor TheDictLibrary {
     }
 
     public func setOrder(_ dictIds: [String]) throws {
+        guard !dictIds.isEmpty else { return }
         let cStrings = dictIds.map { strdup($0) }
         defer { cStrings.forEach { free($0) } }
         let constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
@@ -140,6 +154,51 @@ public actor TheDictLibrary {
             }
         }
         return try decode(LookupResult.self, from: json)
+    }
+
+    // MARK: - Resources
+
+    /// Fetch a binary resource (image, audio, font, stylesheet) stored inside a dictionary.
+    /// Returns `nil` if the resource does not exist.
+    public func getResource(dictId: String, path: String) throws -> DictionaryResource? {
+        var dataPtr: UnsafeMutablePointer<UInt8>?
+        var dataLen: Int = 0
+        var mimePtr: UnsafeMutablePointer<CChar>?
+        var errPtr: UnsafeMutablePointer<CChar>?
+
+        let rc = dictId.withCString { id in
+            path.withCString { resPath in
+                thedict_get_resource(handle, id, resPath, &dataPtr, &dataLen, &mimePtr, &errPtr)
+            }
+        }
+
+        if rc == 1 {
+            if let dataPtr { thedict_free_bytes(dataPtr, dataLen) }
+            _ = Self.consumeString(mimePtr)
+            _ = Self.consumeString(errPtr)
+            return nil
+        }
+
+        if rc != 0 {
+            if let dataPtr { thedict_free_bytes(dataPtr, dataLen) }
+            _ = Self.consumeString(mimePtr)
+            throw TheDictError(Self.consumeString(errPtr) ?? "Failed to fetch resource '\(path)'")
+        }
+
+        defer {
+            if let dataPtr {
+                thedict_free_bytes(dataPtr, dataLen)
+            }
+        }
+        _ = Self.consumeString(errPtr)
+        let mimeType = Self.consumeString(mimePtr) ?? "application/octet-stream"
+        let data: Data
+        if let dataPtr, dataLen > 0 {
+            data = Data(bytes: dataPtr, count: dataLen)
+        } else {
+            data = Data()
+        }
+        return DictionaryResource(data: data, mimeType: mimeType)
     }
 
     // MARK: - History & Bookmarks

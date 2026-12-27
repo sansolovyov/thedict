@@ -17,14 +17,61 @@ public final class DictionaryStore {
     public var query: String = ""
     /// `nil` means "All enabled dictionaries" (like macOS Dictionary.app's All tab).
     public var selectedDictId: String? = nil
-    public var theme: TheDictTheme = .light
-    public var fontScale: Float = 1.0
+    public var themePreference: ThemePreference {
+        didSet {
+            userDefaults.set(themePreference.rawValue, forKey: Self.themePreferenceKey)
+        }
+    }
+    public var systemColorScheme: ColorScheme = .light
+    public var fontScale: Float {
+        didSet {
+            userDefaults.set(fontScale, forKey: Self.fontScaleKey)
+        }
+    }
 
-    private let library: TheDictLibrary
+    /// Effective rendering theme resolved against `systemColorScheme` when `themePreference == .auto`.
+    public var effectiveTheme: TheDictTheme {
+        themePreference.resolvedTheme(isDark: systemColorScheme == .dark)
+    }
+
+    /// Compatibility accessor for the resolved theme.
+    public var theme: TheDictTheme {
+        get { effectiveTheme }
+        set {
+            switch newValue {
+            case .light: themePreference = .light
+            case .dark: themePreference = .dark
+            case .sepia: themePreference = .sepia
+            }
+        }
+    }
+
+    public let library: TheDictLibrary
+    private let userDefaults: UserDefaults
     private var searchTask: Task<Void, Never>?
 
-    public init(library: TheDictLibrary) {
+    private static let themePreferenceKey = "thedict.themePreference"
+    private static let fontScaleKey = "thedict.fontScale"
+
+    public init(library: TheDictLibrary, userDefaults: UserDefaults = .standard) {
         self.library = library
+        self.userDefaults = userDefaults
+        if let rawPref = userDefaults.string(forKey: Self.themePreferenceKey),
+           let pref = ThemePreference(rawValue: rawPref) {
+            self.themePreference = pref
+        } else {
+            self.themePreference = .auto
+        }
+        let savedScale = userDefaults.float(forKey: Self.fontScaleKey)
+        self.fontScale = (savedScale >= 0.7 && savedScale <= 2.2) ? savedScale : 1.0
+    }
+
+    public func updateSystemColorScheme(_ colorScheme: ColorScheme) async {
+        guard systemColorScheme != colorScheme else { return }
+        systemColorScheme = colorScheme
+        if themePreference == .auto, currentLookup != nil {
+            await rerenderCurrent()
+        }
     }
 
     public func loadInitialState() async {
@@ -83,7 +130,7 @@ public final class DictionaryStore {
             let res = try await library.lookup(
                 query: trimmed,
                 dictId: selectedDictId,
-                theme: theme,
+                theme: effectiveTheme,
                 fontScale: fontScale
             )
             currentLookup = res
@@ -108,7 +155,7 @@ public final class DictionaryStore {
                 res = try await library.lookup(
                     query: hit.word,
                     dictId: nil,
-                    theme: theme,
+                    theme: effectiveTheme,
                     fontScale: fontScale
                 )
             } else {
@@ -116,7 +163,7 @@ public final class DictionaryStore {
                     dictId: hit.dictId,
                     articleId: hit.articleId,
                     headword: hit.word,
-                    theme: theme,
+                    theme: effectiveTheme,
                     fontScale: fontScale
                 )
             }
@@ -164,22 +211,91 @@ public final class DictionaryStore {
     public func importFile(url: URL) async {
         isImporting = true
         defer { isImporting = false }
-        let ext = url.pathExtension.lowercased()
+
         do {
-            switch ext {
-            case "mdx":
-                _ = try await library.importMdict(mdxURL: url)
-            case "slob":
-                _ = try await library.importSlob(url: url)
-            case "thedict", "db", "sqlite":
-                _ = try await library.attachDictionary(url: url)
-            default:
-                throw TheDictError("Unsupported file format: .\(ext)")
+            if Self.isDirectory(url) {
+                try await importDirectoryContents(url)
+            } else {
+                try await importSingleFile(url)
             }
             dictionaries = try await library.listDictionaries()
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    public func importFolder(url: URL) async {
+        await importFile(url: url)
+    }
+
+    private func importSingleFile(_ url: URL) async throws {
+        let ext = url.pathExtension.lowercased()
+        switch ext {
+        case "mdx":
+            _ = try await library.importMdict(mdxURL: url)
+        case "ifo":
+            _ = try await library.importStardict(ifoURL: url)
+        case "slob":
+            _ = try await library.importSlob(url: url)
+        case "thedict", "db", "sqlite":
+            _ = try await library.attachDictionary(url: url)
+        default:
+            throw TheDictError(
+                "Unsupported file format: .\(ext). Supported: .mdx, .ifo, .slob, .thedict, or a dictionary folder."
+            )
+        }
+    }
+
+    private func importDirectoryContents(_ folderURL: URL) async throws {
+        let discovered = try Self.discoverDictionaryFiles(in: folderURL)
+        guard !discovered.isEmpty else {
+            throw TheDictError(
+                "No supported dictionary files (.mdx, .ifo, .slob, .thedict) found in \"\(folderURL.lastPathComponent)\"."
+            )
+        }
+
+        var failures: [String] = []
+        for fileURL in discovered {
+            do {
+                try await importSingleFile(fileURL)
+            } catch {
+                failures.append("\(fileURL.lastPathComponent): \(error.localizedDescription)")
+            }
+        }
+
+        if !failures.isEmpty {
+            throw TheDictError(failures.joined(separator: "\n"))
+        }
+    }
+
+    nonisolated private static func isDirectory(_ url: URL) -> Bool {
+        if let values = try? url.resourceValues(forKeys: [.isDirectoryKey]),
+           let isDir = values.isDirectory {
+            return isDir
+        }
+        var isDir: ObjCBool = false
+        return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) && isDir.boolValue
+    }
+
+    nonisolated private static func discoverDictionaryFiles(in folderURL: URL) throws -> [URL] {
+        guard let enumerator = FileManager.default.enumerator(
+            at: folderURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            throw TheDictError("Unable to read folder \"\(folderURL.lastPathComponent)\".")
+        }
+
+        let supportedExtensions: Set<String> = ["mdx", "ifo", "slob", "thedict"]
+        var found: [URL] = []
+        for case let fileURL as URL in enumerator {
+            let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
+            guard values?.isRegularFile == true else { continue }
+            if supportedExtensions.contains(fileURL.pathExtension.lowercased()) {
+                found.append(fileURL)
+            }
+        }
+        return found.sorted { $0.path < $1.path }
     }
 
     public func setDictionaryEnabled(_ dict: DictionaryInfo, enabled: Bool) async {

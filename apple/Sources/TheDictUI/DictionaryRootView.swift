@@ -6,11 +6,26 @@ import TheDictCore
 /// with macOS Dictionary.app's multi-dictionary switching and article browsing.
 public struct DictionaryRootView: View {
     @Bindable private var store: DictionaryStore
+    @Environment(\.colorScheme) private var colorScheme
     @State private var showDictionariesSheet = false
     @State private var showBookmarksSheet = false
     @State private var showAppearancePopover = false
     @State private var showImporter = false
+    @State private var importMode: ImportPickerMode = .file
+    @State private var pendingImportMode: ImportPickerMode?
     @FocusState private var searchFocused: Bool
+
+    private enum ImportPickerMode {
+        case file
+        case folder
+
+        var allowedContentTypes: [UTType] {
+            switch self {
+            case .file: return [.data, .item]
+            case .folder: return [.folder]
+            }
+        }
+    }
 
     public init(store: DictionaryStore) {
         self.store = store
@@ -29,13 +44,30 @@ public struct DictionaryRootView: View {
             .navigationBarHidden(true)
             #endif
             .task {
+                store.systemColorScheme = colorScheme
                 await store.loadInitialState()
             }
-            .sheet(isPresented: $showDictionariesSheet) {
-                DictionariesManagerView(store: store, onRequestImport: {
-                    showDictionariesSheet = false
+            .onChange(of: colorScheme) { _, newScheme in
+                Task { await store.updateSystemColorScheme(newScheme) }
+            }
+            .sheet(isPresented: $showDictionariesSheet, onDismiss: {
+                if let mode = pendingImportMode {
+                    pendingImportMode = nil
+                    importMode = mode
                     showImporter = true
-                })
+                }
+            }) {
+                DictionariesManagerView(
+                    store: store,
+                    onRequestImportFile: {
+                        pendingImportMode = .file
+                        showDictionariesSheet = false
+                    },
+                    onRequestImportFolder: {
+                        pendingImportMode = .folder
+                        showDictionariesSheet = false
+                    }
+                )
             }
             .sheet(isPresented: $showBookmarksSheet) {
                 BookmarksHistoryView(store: store, onSelectWord: { word in
@@ -45,7 +77,7 @@ public struct DictionaryRootView: View {
             }
             .fileImporter(
                 isPresented: $showImporter,
-                allowedContentTypes: [.data, .item],
+                allowedContentTypes: importMode.allowedContentTypes,
                 allowsMultipleSelection: false
             ) { result in
                 if case .success(let urls) = result, let url = urls.first {
@@ -147,7 +179,7 @@ public struct DictionaryRootView: View {
                 .popover(isPresented: $showAppearancePopover) {
                     appearanceControls
                         .padding()
-                        .frame(width: 260)
+                        .frame(width: 280)
                         .presentationCompactAdaptation(.popover)
                 }
             } else {
@@ -222,7 +254,7 @@ public struct DictionaryRootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let lookup = store.currentLookup {
             #if canImport(WebKit)
-            ArticleWebView(html: lookup.html) { targetWord in
+            ArticleWebView(html: lookup.html, library: store.library) { targetWord in
                 Task { await store.openWord(targetWord) }
             }
             #else
@@ -316,15 +348,23 @@ public struct DictionaryRootView: View {
                 .foregroundStyle(.secondary)
             Text("No Dictionaries Installed")
                 .font(.headline)
-            Text("Import an MDict (.mdx), Slob (.slob), or .thedict file to get started.")
+            Text("Import an MDict (.mdx), StarDict (.ifo), Slob (.slob), .thedict file, or a dictionary folder to get started.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
-            Button("Import Dictionary") {
-                showImporter = true
+            HStack(spacing: 12) {
+                Button("Import File") {
+                    importMode = .file
+                    showImporter = true
+                }
+                .buttonStyle(.borderedProminent)
+                Button("Import Folder") {
+                    importMode = .folder
+                    showImporter = true
+                }
+                .buttonStyle(.bordered)
             }
-            .buttonStyle(.borderedProminent)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -335,14 +375,14 @@ public struct DictionaryRootView: View {
                 .font(.headline)
 
             Picker("Theme", selection: Binding(
-                get: { store.theme },
-                set: { newTheme in
-                    store.theme = newTheme
+                get: { store.themePreference },
+                set: { newPref in
+                    store.themePreference = newPref
                     Task { await store.rerenderCurrent() }
                 }
             )) {
-                ForEach(TheDictTheme.allCases, id: \.self) { t in
-                    Text(t.label).tag(t)
+                ForEach(ThemePreference.allCases, id: \.self) { pref in
+                    Text(pref.label).tag(pref)
                 }
             }
             .pickerStyle(.segmented)
@@ -373,7 +413,8 @@ public struct DictionaryRootView: View {
 
 private struct DictionariesManagerView: View {
     @Bindable var store: DictionaryStore
-    let onRequestImport: () -> Void
+    let onRequestImportFile: () -> Void
+    let onRequestImportFolder: () -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -387,9 +428,17 @@ private struct DictionariesManagerView: View {
                         )) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(dict.title).font(.headline)
-                                Text("\(dict.entryCount) entries · \(dict.sourceFormat.uppercased())")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                HStack(spacing: 6) {
+                                    Text("\(dict.entryCount) entries")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    Text(dict.sourceFormatLabel)
+                                        .font(.caption2.weight(.medium))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(.secondary.opacity(0.14), in: Capsule())
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
 
@@ -421,8 +470,17 @@ private struct DictionariesManagerView: View {
                     Button("Done") { dismiss() }
                 }
                 ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        onRequestImport()
+                    Menu {
+                        Button {
+                            onRequestImportFile()
+                        } label: {
+                            Label("Import File…", systemImage: "doc.badge.plus")
+                        }
+                        Button {
+                            onRequestImportFolder()
+                        } label: {
+                            Label("Import Folder…", systemImage: "folder.badge.plus")
+                        }
                     } label: {
                         Label("Import", systemImage: "plus")
                     }

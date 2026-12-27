@@ -14,6 +14,31 @@ public enum TheDictTheme: Int32, CaseIterable, Sendable, Codable {
     }
 }
 
+public enum ThemePreference: String, CaseIterable, Sendable, Codable {
+    case auto
+    case light
+    case dark
+    case sepia
+
+    public var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .light: return "Light"
+        case .dark: return "Dark"
+        case .sepia: return "Sepia"
+        }
+    }
+
+    public func resolvedTheme(isDark: Bool) -> TheDictTheme {
+        switch self {
+        case .auto: return isDark ? .dark : .light
+        case .light: return .light
+        case .dark: return .dark
+        case .sepia: return .sepia
+        }
+    }
+}
+
 public enum TheDictCssMode: Int32, CaseIterable, Sendable, Codable {
     case dictWithTheme = 0
     case unified = 1
@@ -39,6 +64,17 @@ public struct DictionaryInfo: Codable, Identifiable, Hashable, Sendable {
     public var cssMode: Int32
     public let entryCount: Int64
     public let addedAt: Int64
+
+    public var sourceFormatLabel: String {
+        switch sourceFormat.lowercased() {
+        case "stardict": return "StarDict"
+        case "mdict": return "MDict"
+        case "slob": return "Slob"
+        case "thedict": return "TheDict"
+        case "": return "Dictionary"
+        default: return sourceFormat.uppercased()
+        }
+    }
 
     enum CodingKeys: String, CodingKey {
         case id, title, description, enabled
@@ -126,6 +162,16 @@ public struct BookmarkItem: Codable, Identifiable, Hashable, Sendable {
         case normKey = "norm_key"
         case dictId = "dict_id"
         case createdAt = "created_at"
+    }
+}
+
+public struct DictionaryResource: Sendable, Hashable {
+    public let data: Data
+    public let mimeType: String
+
+    public init(data: Data, mimeType: String) {
+        self.data = data
+        self.mimeType = mimeType
     }
 }
 
