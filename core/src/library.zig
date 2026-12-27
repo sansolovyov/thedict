@@ -7,6 +7,7 @@ const text = @import("text.zig");
 const fs_util = @import("fs_util.zig");
 const mdict = @import("importers/mdict.zig");
 const slob = @import("importers/slob.zig");
+const stardict = @import("importers/stardict.zig");
 
 pub const DictRecord = struct {
     id: []u8,
@@ -242,6 +243,27 @@ pub const Library = struct {
         return try self.registerDictFile(rel_path, out_path, dict_id);
     }
 
+    /// Import a StarDict (`.ifo` + sibling `.idx`, `.dict`/`.dict.dz`, optional `.syn` and `res/`)
+    /// into `data_dir/dicts/<id>.thedict` and register it.
+    pub fn importStardictJson(self: *Library, ifo_path: []const u8) ![]u8 {
+        const stem = fs_util.fileStem(ifo_path);
+        const slug = try text.slugify(self.allocator, stem);
+        defer self.allocator.free(slug);
+        const dict_id = try self.nextUniqueId(slug);
+        defer self.allocator.free(dict_id);
+
+        const rel_path = try std.fmt.allocPrint(self.allocator, "dicts/{s}.thedict", .{dict_id});
+        defer self.allocator.free(rel_path);
+        const out_path = try fs_util.joinPath(self.allocator, self.data_dir, rel_path);
+        defer self.allocator.free(out_path);
+
+        fs_util.removeFile(self.allocator, out_path);
+        errdefer fs_util.removeFile(self.allocator, out_path);
+
+        try stardict.importToDictDb(self.allocator, ifo_path, dict_id, out_path);
+        return try self.registerDictFile(rel_path, out_path, dict_id);
+    }
+
     /// Attach an existing `.thedict` file in-place without re-importing.
     pub fn attachDictJson(self: *Library, thedict_path: []const u8) ![]u8 {
         var r = try dict_db.Reader.open(self.allocator, thedict_path);
@@ -382,6 +404,8 @@ pub const Library = struct {
         snippet: []u8,
         exact: bool,
         kind: dict_db.HeadwordKind,
+        match_tier: dict_db.MatchTier,
+        fuzzy_dist: u8,
 
         fn deinit(self: *MergedHit, allocator: Allocator) void {
             allocator.free(self.word);
@@ -391,6 +415,7 @@ pub const Library = struct {
     };
 
     /// Search across all enabled dictionaries (or a single dictionary) and return ranked JSON hits.
+    /// Falls back to FTS5 substring/fuzzy search when prefix search yields fewer than `limit` hits.
     pub fn searchJson(
         self: *Library,
         query: []const u8,
@@ -409,6 +434,7 @@ pub const Library = struct {
             merged.deinit(self.allocator);
         }
 
+        // 1. Fast indexed exact + prefix search
         for (self.dicts.items) |*d| {
             if (!matchesFilter(d, dict_id_filter)) continue;
             const reader = &(d.reader orelse continue);
@@ -427,13 +453,60 @@ pub const Library = struct {
                     .snippet = h.snippet,
                     .exact = h.exact,
                     .kind = h.kind,
+                    .match_tier = h.match_tier,
+                    .fuzzy_dist = h.fuzzy_dist,
                 });
+            }
+        }
+
+        // 2. Fallback to FTS5 substring / fuzzy search when prefix search returned fewer than `eff_limit` hits
+        if (merged.items.len < eff_limit) {
+            const fallback_limit: u32 = @intCast(eff_limit - merged.items.len);
+            for (self.dicts.items) |*d| {
+                if (!matchesFilter(d, dict_id_filter)) continue;
+                const reader = &(d.reader orelse continue);
+
+                const fb_hits = try reader.searchFallback(norm_q, fallback_limit);
+                defer self.allocator.free(fb_hits);
+
+                for (fb_hits) |h| {
+                    var hit = h;
+                    // Guard against duplicates
+                    var dup = false;
+                    for (merged.items) |existing| {
+                        if (existing.article_id == hit.article_id and
+                            std.mem.eql(u8, existing.dict_id, d.record.id) and
+                            std.mem.eql(u8, existing.norm_key, hit.norm_key))
+                        {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) {
+                        hit.deinit(self.allocator);
+                        continue;
+                    }
+                    try merged.append(self.allocator, .{
+                        .word = hit.word,
+                        .norm_key = hit.norm_key,
+                        .dict_id = d.record.id,
+                        .dict_title = d.record.short_title,
+                        .dict_order = d.record.sort_order,
+                        .article_id = hit.article_id,
+                        .snippet = hit.snippet,
+                        .exact = hit.exact,
+                        .kind = hit.kind,
+                        .match_tier = hit.match_tier,
+                        .fuzzy_dist = hit.fuzzy_dist,
+                    });
+                }
             }
         }
 
         std.mem.sort(MergedHit, merged.items, {}, struct {
             fn lessThan(_: void, a: MergedHit, b: MergedHit) bool {
-                if (a.exact != b.exact) return a.exact;
+                if (a.match_tier != b.match_tier) return @intFromEnum(a.match_tier) < @intFromEnum(b.match_tier);
+                if (a.fuzzy_dist != b.fuzzy_dist) return a.fuzzy_dist < b.fuzzy_dist;
                 if (a.kind != b.kind) return @intFromEnum(a.kind) < @intFromEnum(b.kind);
                 const cmp = std.mem.order(u8, a.norm_key, b.norm_key);
                 if (cmp != .eq) return cmp == .lt;
@@ -803,4 +876,95 @@ fn writeDictRecordJson(w: *std.Io.Writer, rec: *const DictRecord) !void {
         rec.entry_count,
         rec.added_at,
     });
+}
+
+test "Library multi-dictionary search ranks exact > prefix > substring > fuzzy" {
+    const gpa = std.testing.allocator;
+    const base_dir = "/tmp/thedict_lib_search_rank_test";
+    const d1_path = base_dir ++ "/dict1.thedict";
+    const d2_path = base_dir ++ "/dict2.thedict";
+    defer {
+        fs_util.removeFile(gpa, d1_path);
+        fs_util.removeFile(gpa, d2_path);
+        fs_util.removeFile(gpa, base_dir ++ "/library.db");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-wal");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-shm");
+    }
+
+    try fs_util.mkdirAll(gpa, base_dir);
+
+    // Dict 1 (higher priority sort_order = 0): has prefix + substring + fuzzy candidates
+    {
+        var w = try dict_db.Writer.create(gpa, d1_path);
+        defer w.deinit();
+        const a1 = try w.addArticle("<p>A sweet red fruit.</p>", "strawberry");
+        try w.addHeadword("strawberry", a1, .primary);
+        const a2 = try w.addArticle("<p>A bush with berries.</p>", "berrybush");
+        try w.addHeadword("berrybush", a2, .primary);
+        const a3 = try w.addArticle("<p>A small pulpy fruit (dict1).</p>", "berry");
+        try w.addHeadword("berry", a3, .primary);
+        const a4 = try w.addArticle("<p>A fortunate discovery.</p>", "serendipity");
+        try w.addHeadword("serendipity", a4, .primary);
+        try w.finish("dict-one", "Dict One", "D1", "", "native");
+    }
+
+    // Dict 2 (lower priority sort_order = 1): also has exact "berry" + substring "blueberry"
+    {
+        var w = try dict_db.Writer.create(gpa, d2_path);
+        defer w.deinit();
+        const a1 = try w.addArticle("<p>A small pulpy fruit (dict2).</p>", "berry");
+        try w.addHeadword("berry", a1, .primary);
+        const a2 = try w.addArticle("<p>A small blue fruit.</p>", "blueberry");
+        try w.addHeadword("blueberry", a2, .primary);
+        try w.finish("dict-two", "Dict Two", "D2", "", "native");
+    }
+
+    const lib = try Library.open(gpa, base_dir);
+    defer lib.close();
+
+    const j1 = try lib.attachDictJson(d1_path);
+    gpa.free(j1);
+    const j2 = try lib.attachDictJson(d2_path);
+    gpa.free(j2);
+
+    const Hit = struct {
+        word: []const u8,
+        dict_id: []const u8,
+        exact: bool,
+    };
+
+    // Query "berry" -> exact (dict-one, dict-two) > prefix (berrybush) > substring (blueberry, strawberry)
+    const search_json = try lib.searchJson("berry", null, 10);
+    defer gpa.free(search_json);
+
+    const parsed = try std.json.parseFromSlice([]Hit, gpa, search_json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(@as(usize, 5), parsed.value.len);
+    // Exact matches first, ordered by dict sort_order
+    try std.testing.expectEqualStrings("berry", parsed.value[0].word);
+    try std.testing.expectEqualStrings("dict-one", parsed.value[0].dict_id);
+    try std.testing.expect(parsed.value[0].exact);
+
+    try std.testing.expectEqualStrings("berry", parsed.value[1].word);
+    try std.testing.expectEqualStrings("dict-two", parsed.value[1].dict_id);
+    try std.testing.expect(parsed.value[1].exact);
+
+    // Prefix match next
+    try std.testing.expectEqualStrings("berrybush", parsed.value[2].word);
+    try std.testing.expect(!parsed.value[2].exact);
+
+    // Substring fallback matches last
+    try std.testing.expectEqualStrings("blueberry", parsed.value[3].word);
+    try std.testing.expectEqualStrings("strawberry", parsed.value[4].word);
+
+    // Fuzzy typo query "serendipiy" -> returns "serendipity" even when prefix yields 0 hits
+    const fuzzy_json = try lib.searchJson("serendipiy", null, 10);
+    defer gpa.free(fuzzy_json);
+    const fuzzy_parsed = try std.json.parseFromSlice([]Hit, gpa, fuzzy_json, .{ .ignore_unknown_fields = true });
+    defer fuzzy_parsed.deinit();
+
+    try std.testing.expectEqual(@as(usize, 1), fuzzy_parsed.value.len);
+    try std.testing.expectEqualStrings("serendipity", fuzzy_parsed.value[0].word);
+    try std.testing.expect(!fuzzy_parsed.value[0].exact);
 }

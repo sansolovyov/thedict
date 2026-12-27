@@ -58,6 +58,14 @@ char* thedict_import_slob(
     char** err_out
 );
 
+/// Import a StarDict dictionary (.ifo, plus sibling .idx, .dict/.dict.dz, optional .syn and res/).
+/// Returns a JSON object describing the imported dictionary, or NULL on error.
+char* thedict_import_stardict(
+    TheDictLibrary* lib,
+    const char* ifo_path,
+    char** err_out
+);
+
 /// Attach an existing `.thedict` SQLite dictionary file to the library.
 /// Returns a JSON object describing the dictionary, or NULL on error.
 char* thedict_attach_dict(

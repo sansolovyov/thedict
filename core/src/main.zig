@@ -9,13 +9,14 @@ const usage =
     \\  thedict [--data <dir>] <command> [args...]
     \\
     \\Commands:
-    \\  import-mdict <file.mdx> [--mdd <file.mdd>] [--css <file.css>]
-    \\  import-slob  <file.slob>
-    \\  attach       <file.thedict>
+    \\  import-mdict    <file.mdx> [--mdd <file.mdd>] [--css <file.css>]
+    \\  import-slob     <file.slob>
+    \\  import-stardict <file.ifo>
+    \\  attach          <file.thedict>
     \\  list
-    \\  search       <query> [--dict <id>] [--limit <n>]
-    \\  lookup       <word> [--dict <id>] [--theme light|dark|sepia] [--scale <f>] [--html-out <file.html>]
-    \\  history      [--clear]
+    \\  search          <query> [--dict <id>] [--limit <n>]
+    \\  lookup          <word> [--dict <id>] [--theme light|dark|sepia] [--scale <f>] [--html-out <file.html>]
+    \\  history         [--clear]
     \\  bookmarks
     \\
 ;
@@ -72,6 +73,11 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "import-slob")) {
         if (idx >= args.len) return error.MissingArgument;
         const json = try lib.importSlobJson(args[idx]);
+        defer gpa.free(json);
+        try out.print("{s}\n", .{json});
+    } else if (std.mem.eql(u8, cmd, "import-stardict")) {
+        if (idx >= args.len) return error.MissingArgument;
+        const json = try lib.importStardictJson(args[idx]);
         defer gpa.free(json);
         try out.print("{s}\n", .{json});
     } else if (std.mem.eql(u8, cmd, "attach")) {

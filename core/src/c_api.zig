@@ -97,6 +97,28 @@ export fn thedict_import_slob(
     return dupCString(json);
 }
 
+export fn thedict_import_stardict(
+    lib: ?*TheDictLibrary,
+    ifo_path: ?[*:0]const u8,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const path = optSpan(ifo_path) orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const json = l.importStardictJson(path) catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer c_allocator.free(json);
+    return dupCString(json);
+}
+
 export fn thedict_attach_dict(
     lib: ?*TheDictLibrary,
     thedict_path: ?[*:0]const u8,
@@ -456,4 +478,49 @@ test "C ABI lifecycle, history, and bookmarks" {
 
     try std.testing.expectEqual(@as(i32, 1), thedict_toggle_bookmark(lib, "Abaft", "w1913", "Toward the stern", &err));
     try std.testing.expectEqual(@as(i32, 0), thedict_toggle_bookmark(lib, "Abaft", "w1913", "Toward the stern", &err));
+}
+
+test "C ABI thedict_import_stardict" {
+    const base_dir = "/tmp/thedict_c_abi_stardict_test";
+    const ifo_path = base_dir ++ "/sample.ifo";
+    const idx_path = base_dir ++ "/sample.idx";
+    const dict_path = base_dir ++ "/sample.dict";
+    defer {
+        td.fs_util.removeFile(c_allocator, ifo_path);
+        td.fs_util.removeFile(c_allocator, idx_path);
+        td.fs_util.removeFile(c_allocator, dict_path);
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/dicts/sample.thedict");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db-wal");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db-shm");
+        td.fs_util.removeDir(c_allocator, base_dir ++ "/dicts");
+        td.fs_util.removeDir(c_allocator, base_dir);
+    }
+
+    try td.fs_util.mkdirAll(c_allocator, base_dir);
+    const body = "Toward the stern.";
+    try td.fs_util.writeFile(c_allocator, dict_path, body);
+
+    var idx_buf: [6 + 4 + 4]u8 = undefined;
+    @memcpy(idx_buf[0..5], "Abaft");
+    idx_buf[5] = 0;
+    std.mem.writeInt(u32, idx_buf[6..10], 0, .big);
+    std.mem.writeInt(u32, idx_buf[10..14], @intCast(body.len), .big);
+    try td.fs_util.writeFile(c_allocator, idx_path, &idx_buf);
+
+    try td.fs_util.writeFile(
+        c_allocator,
+        ifo_path,
+        "StarDict's dict ifo file\nversion=2.4.2\nwordcount=1\nidxfilesize=14\nbookname=C ABI StarDict\nsametypesequence=m\n",
+    );
+
+    var err: ?[*:0]u8 = null;
+    const lib = thedict_open(base_dir, &err);
+    try std.testing.expect(err == null and lib != null);
+    defer thedict_close(lib);
+
+    const imp = thedict_import_stardict(lib, ifo_path, &err);
+    try std.testing.expect(err == null and imp != null);
+    defer thedict_free_string(imp);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(imp.?), "C ABI StarDict") != null);
 }

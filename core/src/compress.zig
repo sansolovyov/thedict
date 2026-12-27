@@ -42,6 +42,38 @@ pub fn zlibDecompress(allocator: Allocator, compressed: []const u8) Error![]u8 {
     return try out.toOwnedSlice();
 }
 
+/// Compress `input` into a gzip (RFC 1952) stream. Caller owns the returned slice.
+pub fn gzipCompress(allocator: Allocator, input: []const u8) Error![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try out.ensureUnusedCapacity(64);
+
+    const window = try allocator.alloc(u8, flate.max_window_len);
+    defer allocator.free(window);
+
+    var comp = flate.Compress.init(&out.writer, window, .gzip, .level_4) catch
+        return error.CompressionFailed;
+    comp.writer.writeAll(input) catch return error.CompressionFailed;
+    comp.finish() catch return error.CompressionFailed;
+
+    return try out.toOwnedSlice();
+}
+
+/// Decompress a gzip (RFC 1952) or dictzip (`.dict.dz`) stream. Caller owns the returned slice.
+pub fn gzipDecompress(allocator: Allocator, compressed: []const u8) Error![]u8 {
+    var in_reader: std.Io.Reader = .fixed(compressed);
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+
+    const window = try allocator.alloc(u8, flate.max_window_len);
+    defer allocator.free(window);
+
+    var dec = flate.Decompress.init(&in_reader, .gzip, window);
+    _ = dec.reader.streamRemaining(&out.writer) catch return error.DecompressionFailed;
+
+    return try out.toOwnedSlice();
+}
+
 /// Decompress a raw LZMA2 stream (used by Slob `.slob` files). Caller owns the returned slice.
 pub fn lzma2Decompress(allocator: Allocator, compressed: []const u8) Error![]u8 {
     var decode = lzma2.Decode.init(allocator) catch return error.OutOfMemory;
@@ -257,4 +289,17 @@ test "lzma2 decompress" {
     const restored = try lzma2Decompress(gpa, compressed);
     defer gpa.free(restored);
     try std.testing.expectEqualStrings("Hello\n", restored);
+}
+
+test "gzip compress and decompress round-trip" {
+    const gpa = std.testing.allocator;
+    const sample = "StarDict dictzip test payload with repeated text text text text.";
+    const compressed = try gzipCompress(gpa, sample);
+    defer gpa.free(compressed);
+    try std.testing.expectEqual(@as(u8, 0x1f), compressed[0]);
+    try std.testing.expectEqual(@as(u8, 0x8b), compressed[1]);
+
+    const restored = try gzipDecompress(gpa, compressed);
+    defer gpa.free(restored);
+    try std.testing.expectEqualStrings(sample, restored);
 }

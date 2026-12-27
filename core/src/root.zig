@@ -8,6 +8,7 @@ pub const render = @import("render.zig");
 pub const library = @import("library.zig");
 pub const mdict = @import("importers/mdict.zig");
 pub const slob = @import("importers/slob.zig");
+pub const stardict = @import("importers/stardict.zig");
 
 pub const Library = library.Library;
 pub const Theme = render.Theme;
@@ -20,6 +21,8 @@ test {
     _ = text;
     _ = dict_db;
     _ = render;
+    _ = library;
     _ = mdict;
     _ = slob;
+    _ = stardict;
 }

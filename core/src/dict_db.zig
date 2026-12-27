@@ -11,6 +11,13 @@ pub const HeadwordKind = enum(i32) {
     alias = 1,
 };
 
+pub const MatchTier = enum(u8) {
+    exact = 0,
+    prefix = 1,
+    substring = 2,
+    fuzzy = 3,
+};
+
 pub const DictMeta = struct {
     id: []u8,
     title: []u8,
@@ -38,6 +45,8 @@ pub const SearchHit = struct {
     snippet: []u8,
     exact: bool,
     kind: HeadwordKind,
+    match_tier: MatchTier = .prefix,
+    fuzzy_dist: u8 = 0,
 
     pub fn deinit(self: *SearchHit, allocator: Allocator) void {
         allocator.free(self.word);
@@ -262,6 +271,13 @@ pub const Writer = struct {
 
         try self.db.exec(
             \\CREATE INDEX idx_headwords_norm ON headwords(norm_key, kind, id);
+            \\CREATE VIRTUAL TABLE headwords_fts USING fts5(
+            \\    norm_key,
+            \\    content='headwords',
+            \\    content_rowid='id',
+            \\    tokenize='trigram'
+            \\);
+            \\INSERT INTO headwords_fts(headwords_fts) VALUES('rebuild');
             \\COMMIT;
             \\ANALYZE;
             \\PRAGMA journal_mode = DELETE;
@@ -274,12 +290,21 @@ pub const Writer = struct {
 pub const Reader = struct {
     allocator: Allocator,
     db: sqlite.Db,
+    has_fts: bool = false,
 
     pub fn open(allocator: Allocator, path: []const u8) !Reader {
         var db = try sqlite.Db.openReadOnly(allocator, path);
         errdefer db.close();
         try db.exec("PRAGMA query_only = ON;");
-        return .{ .allocator = allocator, .db = db };
+
+        var has_fts = false;
+        if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'headwords_fts' LIMIT 1;")) |s| {
+            var stmt = s;
+            defer stmt.deinit();
+            has_fts = stmt.step() catch false;
+        } else |_| {}
+
+        return .{ .allocator = allocator, .db = db, .has_fts = has_fts };
     }
 
     pub fn close(self: *Reader) void {
@@ -383,6 +408,7 @@ pub const Reader = struct {
                     .snippet = try self.allocator.dupe(u8, stmt.columnText(3)),
                     .exact = true,
                     .kind = if (stmt.columnInt(4) == 0) .primary else .alias,
+                    .match_tier = .exact,
                 });
             }
         }
@@ -423,7 +449,197 @@ pub const Reader = struct {
                     .snippet = try self.allocator.dupe(u8, stmt.columnText(3)),
                     .exact = false,
                     .kind = if (stmt.columnInt(4) == 0) .primary else .alias,
+                    .match_tier = .prefix,
                 });
+            }
+        }
+
+        return try hits.toOwnedSlice(self.allocator);
+    }
+
+    /// Fallback search using FTS5 trigram index (substring + typo-tolerant fuzzy matches),
+    /// or `instr()` scan for legacy `.thedict` files without `headwords_fts` or very short queries.
+    /// Excludes exact and prefix matches (which are returned by `searchPrefix`).
+    pub fn searchFallback(self: *Reader, norm_query: []const u8, limit: u32) ![]SearchHit {
+        if (norm_query.len == 0 or limit == 0) return &.{};
+
+        const upper_opt = try text.prefixUpperBound(self.allocator, norm_query);
+        defer if (upper_opt) |u| self.allocator.free(u);
+
+        var hits: std.ArrayList(SearchHit) = .empty;
+        errdefer {
+            for (hits.items) |*h| h.deinit(self.allocator);
+            hits.deinit(self.allocator);
+        }
+
+        var seen_ids = std.AutoHashMap(i64, void).init(self.allocator);
+        defer seen_ids.deinit();
+
+        const q_cp_len = utf8CodepointCount(norm_query);
+
+        // Tier A: Substring match (FTS5 trigram phrase when available and len >= 3, else instr())
+        if (self.has_fts and q_cp_len >= 3) {
+            const fts_phrase = try buildFtsPhrase(self.allocator, norm_query);
+            defer self.allocator.free(fts_phrase);
+
+            const sql = if (upper_opt != null)
+                \\SELECT h.id, h.display_key, h.norm_key, h.article_id, a.snippet, h.kind
+                \\FROM headwords_fts f
+                \\JOIN headwords h ON h.id = f.rowid
+                \\JOIN articles a ON a.id = h.article_id
+                \\WHERE headwords_fts MATCH ?1
+                \\  AND NOT (h.norm_key >= ?2 AND h.norm_key < ?3)
+                \\ORDER BY h.kind ASC, length(h.norm_key) ASC, h.norm_key ASC
+                \\LIMIT ?4;
+            else
+                \\SELECT h.id, h.display_key, h.norm_key, h.article_id, a.snippet, h.kind
+                \\FROM headwords_fts f
+                \\JOIN headwords h ON h.id = f.rowid
+                \\JOIN articles a ON a.id = h.article_id
+                \\WHERE headwords_fts MATCH ?1
+                \\  AND h.norm_key < ?2
+                \\ORDER BY h.kind ASC, length(h.norm_key) ASC, h.norm_key ASC
+                \\LIMIT ?3;
+            ;
+
+            var stmt = try self.db.prepare(sql);
+            defer stmt.deinit();
+            try stmt.bindText(1, fts_phrase);
+            try stmt.bindText(2, norm_query);
+            if (upper_opt) |u| {
+                try stmt.bindText(3, u);
+                try stmt.bindInt(4, @intCast(limit));
+            } else {
+                try stmt.bindInt(3, @intCast(limit));
+            }
+
+            while (try stmt.step()) {
+                const hw_id = stmt.columnInt64(0);
+                try seen_ids.put(hw_id, {});
+                try hits.append(self.allocator, .{
+                    .word = try self.allocator.dupe(u8, stmt.columnText(1)),
+                    .norm_key = try self.allocator.dupe(u8, stmt.columnText(2)),
+                    .article_id = stmt.columnInt64(3),
+                    .snippet = try self.allocator.dupe(u8, stmt.columnText(4)),
+                    .exact = false,
+                    .kind = if (stmt.columnInt(5) == 0) .primary else .alias,
+                    .match_tier = .substring,
+                });
+            }
+        } else if (q_cp_len >= 2) {
+            const sql = if (upper_opt != null)
+                \\SELECT h.id, h.display_key, h.norm_key, h.article_id, a.snippet, h.kind
+                \\FROM headwords h
+                \\JOIN articles a ON a.id = h.article_id
+                \\WHERE instr(h.norm_key, ?1) > 0
+                \\  AND NOT (h.norm_key >= ?1 AND h.norm_key < ?2)
+                \\ORDER BY h.kind ASC, length(h.norm_key) ASC, h.norm_key ASC
+                \\LIMIT ?3;
+            else
+                \\SELECT h.id, h.display_key, h.norm_key, h.article_id, a.snippet, h.kind
+                \\FROM headwords h
+                \\JOIN articles a ON a.id = h.article_id
+                \\WHERE instr(h.norm_key, ?1) > 0
+                \\  AND h.norm_key < ?1
+                \\ORDER BY h.kind ASC, length(h.norm_key) ASC, h.norm_key ASC
+                \\LIMIT ?2;
+            ;
+
+            var stmt = try self.db.prepare(sql);
+            defer stmt.deinit();
+            try stmt.bindText(1, norm_query);
+            if (upper_opt) |u| {
+                try stmt.bindText(2, u);
+                try stmt.bindInt(3, @intCast(limit));
+            } else {
+                try stmt.bindInt(2, @intCast(limit));
+            }
+
+            while (try stmt.step()) {
+                const hw_id = stmt.columnInt64(0);
+                try seen_ids.put(hw_id, {});
+                try hits.append(self.allocator, .{
+                    .word = try self.allocator.dupe(u8, stmt.columnText(1)),
+                    .norm_key = try self.allocator.dupe(u8, stmt.columnText(2)),
+                    .article_id = stmt.columnInt64(3),
+                    .snippet = try self.allocator.dupe(u8, stmt.columnText(4)),
+                    .exact = false,
+                    .kind = if (stmt.columnInt(5) == 0) .primary else .alias,
+                    .match_tier = .substring,
+                });
+            }
+        }
+
+        // Tier B: FTS5 trigram OR fuzzy match (typo tolerance) when still under limit
+        if (self.has_fts and hits.items.len < limit and q_cp_len >= 4) {
+            if (try buildTrigramOrQuery(self.allocator, norm_query)) |or_query| {
+                defer self.allocator.free(or_query);
+
+                const sql = if (upper_opt != null)
+                    \\SELECT h.id, h.display_key, h.norm_key, h.article_id, a.snippet, h.kind
+                    \\FROM headwords_fts f
+                    \\JOIN headwords h ON h.id = f.rowid
+                    \\JOIN articles a ON a.id = h.article_id
+                    \\WHERE headwords_fts MATCH ?1
+                    \\  AND NOT (h.norm_key >= ?2 AND h.norm_key < ?3)
+                    \\ORDER BY bm25(headwords_fts) ASC
+                    \\LIMIT 64;
+                else
+                    \\SELECT h.id, h.display_key, h.norm_key, h.article_id, a.snippet, h.kind
+                    \\FROM headwords_fts f
+                    \\JOIN headwords h ON h.id = f.rowid
+                    \\JOIN articles a ON a.id = h.article_id
+                    \\WHERE headwords_fts MATCH ?1
+                    \\  AND h.norm_key < ?2
+                    \\ORDER BY bm25(headwords_fts) ASC
+                    \\LIMIT 64;
+                ;
+
+                var stmt = try self.db.prepare(sql);
+                defer stmt.deinit();
+                try stmt.bindText(1, or_query);
+                try stmt.bindText(2, norm_query);
+                if (upper_opt) |u| {
+                    try stmt.bindText(3, u);
+                }
+
+                const max_dist: u8 = if (q_cp_len <= 5) 1 else 2;
+                const fuzzy_start = hits.items.len;
+
+                while (try stmt.step()) {
+                    const hw_id = stmt.columnInt64(0);
+                    if (seen_ids.contains(hw_id)) continue;
+
+                    const cand_norm = stmt.columnText(2);
+                    const dist = editDistanceBounded(norm_query, cand_norm, max_dist) orelse continue;
+                    if (dist == 0 or dist > max_dist) continue;
+
+                    try seen_ids.put(hw_id, {});
+                    try hits.append(self.allocator, .{
+                        .word = try self.allocator.dupe(u8, stmt.columnText(1)),
+                        .norm_key = try self.allocator.dupe(u8, cand_norm),
+                        .article_id = stmt.columnInt64(3),
+                        .snippet = try self.allocator.dupe(u8, stmt.columnText(4)),
+                        .exact = false,
+                        .kind = if (stmt.columnInt(5) == 0) .primary else .alias,
+                        .match_tier = .fuzzy,
+                        .fuzzy_dist = dist,
+                    });
+                }
+
+                if (hits.items.len > fuzzy_start) {
+                    std.mem.sort(SearchHit, hits.items[fuzzy_start..], {}, struct {
+                        fn lessThan(_: void, a: SearchHit, b: SearchHit) bool {
+                            if (a.fuzzy_dist != b.fuzzy_dist) return a.fuzzy_dist < b.fuzzy_dist;
+                            if (a.kind != b.kind) return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+                            return std.mem.order(u8, a.norm_key, b.norm_key) == .lt;
+                        }
+                    }.lessThan);
+                    if (hits.items.len > limit) {
+                        for (hits.items[limit..]) |*extra| extra.deinit(self.allocator);
+                        hits.shrinkRetainingCapacity(limit);
+                    }
+                }
             }
         }
 
@@ -542,6 +758,115 @@ pub const Reader = struct {
     }
 };
 
+fn utf8CodepointCount(s: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        i += @min(n, s.len - i);
+        count += 1;
+    }
+    return count;
+}
+
+fn buildFtsPhrase(allocator: Allocator, s: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.append(allocator, '"');
+    for (s) |c| {
+        if (c == '"') try out.append(allocator, '"');
+        try out.append(allocator, c);
+    }
+    try out.append(allocator, '"');
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Build an FTS5 `OR` query of overlapping 3-codepoint trigrams from `s` (up to 16 trigrams).
+fn buildTrigramOrQuery(allocator: Allocator, s: []const u8) !?[]u8 {
+    var offsets: [65]usize = undefined;
+    var cp_count: usize = 0;
+    var i: usize = 0;
+    while (i < s.len and cp_count < 64) {
+        offsets[cp_count] = i;
+        cp_count += 1;
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        i += @min(n, s.len - i);
+    }
+    offsets[cp_count] = i;
+
+    if (cp_count < 3) return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    const max_trigrams = @min(cp_count - 2, 16);
+    var emitted: usize = 0;
+    for (0..max_trigrams) |t| {
+        const tri = s[offsets[t]..offsets[t + 3]];
+        if (emitted > 0) try out.appendSlice(allocator, " OR ");
+        try out.append(allocator, '"');
+        for (tri) |c| {
+            if (c == '"') try out.append(allocator, '"');
+            try out.append(allocator, c);
+        }
+        try out.append(allocator, '"');
+        emitted += 1;
+    }
+
+    if (emitted == 0) {
+        out.deinit(allocator);
+        return null;
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Bounded Levenshtein edit distance on UTF-8 codepoints (returns null if > `max_dist`).
+fn editDistanceBounded(a: []const u8, b: []const u8, max_dist: u8) ?u8 {
+    var acps: [64]u21 = undefined;
+    var bcps: [64]u21 = undefined;
+    const alen = decodeCodepoints(a, &acps) orelse return null;
+    const blen = decodeCodepoints(b, &bcps) orelse return null;
+
+    const diff = if (alen > blen) alen - blen else blen - alen;
+    if (diff > max_dist) return null;
+
+    var prev: [65]u8 = undefined;
+    var curr: [65]u8 = undefined;
+    for (0..blen + 1) |j| prev[j] = @intCast(j);
+
+    for (0..alen) |i| {
+        curr[0] = @intCast(i + 1);
+        var row_min: u8 = curr[0];
+        for (0..blen) |j| {
+            const cost: u8 = if (acps[i] == bcps[j]) 0 else 1;
+            const del = prev[j + 1] +| 1;
+            const ins = curr[j] +| 1;
+            const sub = prev[j] +| cost;
+            const v = @min(@min(del, ins), sub);
+            curr[j + 1] = v;
+            if (v < row_min) row_min = v;
+        }
+        if (row_min > max_dist) return null;
+        @memcpy(prev[0 .. blen + 1], curr[0 .. blen + 1]);
+    }
+
+    return if (prev[blen] <= max_dist) prev[blen] else null;
+}
+
+fn decodeCodepoints(s: []const u8, buf: *[64]u21) ?usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        if (count >= buf.len) return null;
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch return null;
+        if (i + n > s.len) return null;
+        buf[count] = std.unicode.utf8Decode(s[i .. i + n]) catch return null;
+        count += 1;
+        i += n;
+    }
+    return count;
+}
+
 test "dict_db write, search, and read round-trip" {
     const gpa = std.testing.allocator;
     const tmp_path = "/tmp/thedict_unit_test.thedict";
@@ -596,4 +921,66 @@ test "dict_db write, search, and read round-trip" {
         defer gpa.free(css);
         try std.testing.expectEqualStrings(".entry { color: inherit; }", css);
     }
+}
+
+test "dict_db FTS5 fallback finds substring and fuzzy typo matches" {
+    const gpa = std.testing.allocator;
+    const tmp_path = "/tmp/thedict_fts5_test.thedict";
+    defer @import("fs_util.zig").removeFile(gpa, tmp_path);
+
+    {
+        var w = try Writer.create(gpa, tmp_path);
+        defer w.deinit();
+
+        const words = [_]struct { hw: []const u8, def: []const u8 }{
+            .{ .hw = "berry", .def = "A small pulpy fruit." },
+            .{ .hw = "berrybush", .def = "A bush bearing berries." },
+            .{ .hw = "strawberry", .def = "A sweet red fruit." },
+            .{ .hw = "blueberry", .def = "A small blue fruit." },
+            .{ .hw = "New York", .def = "A city in the United States." },
+            .{ .hw = "Serendipity", .def = "Finding valuable things by chance." },
+        };
+        for (words) |item| {
+            const aid = try w.addArticle(item.def, item.hw);
+            try w.addHeadword(item.hw, aid, .primary);
+        }
+        try w.finish("fts-dict", "FTS Dict", "FTS", "", "native");
+    }
+
+    var r = try Reader.open(gpa, tmp_path);
+    defer r.close();
+    try std.testing.expect(r.has_fts);
+
+    // Substring match via FTS5 trigram: "berry" excludes exact/prefix ("berry", "berrybush")
+    // and finds "blueberry", "strawberry"
+    const sub_hits = try r.searchFallback("berry", 10);
+    defer {
+        for (sub_hits) |*h| @constCast(h).deinit(gpa);
+        gpa.free(sub_hits);
+    }
+    try std.testing.expectEqual(@as(usize, 2), sub_hits.len);
+    try std.testing.expectEqual(MatchTier.substring, sub_hits[0].match_tier);
+    try std.testing.expectEqualStrings("blueberry", sub_hits[0].word);
+    try std.testing.expectEqualStrings("strawberry", sub_hits[1].word);
+
+    // Word inside phrase: "york" -> "New York"
+    const phrase_hits = try r.searchFallback("york", 10);
+    defer {
+        for (phrase_hits) |*h| @constCast(h).deinit(gpa);
+        gpa.free(phrase_hits);
+    }
+    try std.testing.expectEqual(@as(usize, 1), phrase_hits.len);
+    try std.testing.expectEqualStrings("New York", phrase_hits[0].word);
+    try std.testing.expectEqual(MatchTier.substring, phrase_hits[0].match_tier);
+
+    // Typo / fuzzy match: "serendipiy" -> "Serendipity" (edit distance 1)
+    const fuzzy_hits = try r.searchFallback("serendipiy", 10);
+    defer {
+        for (fuzzy_hits) |*h| @constCast(h).deinit(gpa);
+        gpa.free(fuzzy_hits);
+    }
+    try std.testing.expectEqual(@as(usize, 1), fuzzy_hits.len);
+    try std.testing.expectEqualStrings("Serendipity", fuzzy_hits[0].word);
+    try std.testing.expectEqual(MatchTier.fuzzy, fuzzy_hits[0].match_tier);
+    try std.testing.expectEqual(@as(u8, 1), fuzzy_hits[0].fuzzy_dist);
 }
