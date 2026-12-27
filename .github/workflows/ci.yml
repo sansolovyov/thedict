@@ -133,7 +133,7 @@ jobs:
 
   ios-linux:
     name: iOS App via xtool (Linux)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       # Extract AppImage on the fly so xtool works without FUSE on CI runners.
       APPIMAGE_EXTRACT_AND_RUN: "1"
@@ -155,11 +155,6 @@ jobs:
           restore-keys: |
             zig-ios-linux-${{ runner.os }}-${{ hashFiles('mise.toml') }}-
             zig-ios-linux-${{ runner.os }}-
-
-      - name: Install Swift toolchain
-        uses: swift-actions/setup-swift@v2
-        with:
-          swift-version: "6.0"
 
       - name: Install xtool (Linux AppImage)
         run: |
@@ -192,6 +187,12 @@ jobs:
             echo "available=false" >> "$GITHUB_OUTPUT"
             echo "::notice title=Darwin Swift SDK not configured::Set the DARWIN_SDK_URL secret (see apple/README.md) to enable Linux-to-iOS Zig cross-compilation and xtool dev build in CI."
           fi
+
+      - name: Install Swift toolchain
+        if: steps.sdk_check.outputs.available == 'true'
+        uses: swift-actions/setup-swift@v2
+        with:
+          swift-version: "6.0"
 
       - name: Cache Darwin Swift SDK
         if: steps.sdk_check.outputs.available == 'true'

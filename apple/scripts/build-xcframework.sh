@@ -14,20 +14,35 @@ trap cleanup EXIT
 rm -rf "$BUILD_TMP" "$OUT_DIR/TheDictCore.xcframework"
 mkdir -p "$BUILD_TMP" "$OUT_DIR"
 
-echo "==> Building libthedict for iOS device (aarch64-ios.17.0)..."
+build_slice() {
+    local name="$1"
+    local target="$2"
+    local sdk="$3"
+    local libc_file="$BUILD_TMP/${name}-libc.txt"
+
+    cat <<EOF > "$libc_file"
+include_dir=${sdk}/usr/include
+sys_include_dir=${sdk}/usr/include
+cc_dir=${sdk}/usr/include
+crt_dir=${sdk}/usr/lib
+msvc_lib_dir=
+kernel32_lib_dir=
+darwin_sdk_dir=${sdk}
+EOF
+
+    echo "==> Building libthedict for ${name} (${target})..."
+    (cd "$CORE_DIR" && zig build lib -Dtarget="$target" -Doptimize=ReleaseFast \
+        --libc "$libc_file" --sysroot "$sdk" --prefix "$BUILD_TMP/$name")
+}
+
 IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-(cd "$CORE_DIR" && zig build lib -Dtarget=aarch64-ios.17.0 -Doptimize=ReleaseFast \
-    --sysroot "$IOS_SDK" --prefix "$BUILD_TMP/ios-arm64")
+build_slice "ios-arm64" "aarch64-ios.17.0" "$IOS_SDK"
 
-echo "==> Building libthedict for iOS Simulator (aarch64-ios-simulator.17.0)..."
 SIM_SDK="$(xcrun --sdk iphonesimulator --show-sdk-path)"
-(cd "$CORE_DIR" && zig build lib -Dtarget=aarch64-ios-simulator.17.0 -Doptimize=ReleaseFast \
-    --sysroot "$SIM_SDK" --prefix "$BUILD_TMP/ios-sim-arm64")
+build_slice "ios-sim-arm64" "aarch64-ios.17.0-simulator" "$SIM_SDK"
 
-echo "==> Building libthedict for macOS (aarch64-macos.14.0)..."
 MAC_SDK="$(xcrun --sdk macosx --show-sdk-path)"
-(cd "$CORE_DIR" && zig build lib -Dtarget=aarch64-macos.14.0 -Doptimize=ReleaseFast \
-    --sysroot "$MAC_SDK" --prefix "$BUILD_TMP/macos-arm64")
+build_slice "macos-arm64" "aarch64-macos.14.0" "$MAC_SDK"
 
 echo "==> Packaging TheDictCore.xcframework..."
 xcodebuild -create-xcframework \

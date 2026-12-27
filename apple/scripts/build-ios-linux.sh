@@ -128,7 +128,7 @@ LIBC_FILE="$BUILD_TMP/ios-libc.txt"
 cat <<EOF > "$LIBC_FILE"
 include_dir=${IOS_SDK}/usr/include
 sys_include_dir=${IOS_SDK}/usr/include
-cc_dir=
+cc_dir=${IOS_SDK}/usr/include
 crt_dir=${IOS_SDK}/usr/lib
 msvc_lib_dir=
 kernel32_lib_dir=
