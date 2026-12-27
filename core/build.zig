@@ -13,14 +13,36 @@ const sqlite_c_flags: []const []const u8 = &.{
     "-O2",
 };
 
-fn configureSqlite(b: *std.Build, mod: *std.Build.Module) void {
-    mod.link_libc = true;
-    mod.addIncludePath(b.path("vendor/sqlite"));
-    mod.addIncludePath(b.path("include"));
-    mod.addCSourceFile(.{
+fn buildSqliteObject(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Step.Compile {
+    // Compile the 276k-line SQLite amalgamation once per target with ReleaseFast
+    // (no UBSan overhead, fast even in Zig Debug builds) and reuse the cached
+    // object across lib, exe, tests, and optimize-mode switches.
+    const sqlite_mod = b.createModule(.{
+        .target = target,
+        .optimize = .ReleaseFast,
+        .link_libc = true,
+        .pic = true,
+    });
+    sqlite_mod.addIncludePath(b.path("vendor/sqlite"));
+    sqlite_mod.addCSourceFile(.{
         .file = b.path("vendor/sqlite/sqlite3.c"),
         .flags = sqlite_c_flags,
     });
+    return b.addObject(.{
+        .name = "sqlite3",
+        .root_module = sqlite_mod,
+    });
+}
+
+fn configureSqlite(
+    b: *std.Build,
+    mod: *std.Build.Module,
+    sqlite_obj: *std.Build.Step.Compile,
+) void {
+    mod.link_libc = true;
+    mod.addIncludePath(b.path("vendor/sqlite"));
+    mod.addIncludePath(b.path("include"));
+    mod.addObject(sqlite_obj);
 }
 
 pub fn build(b: *std.Build) void {
@@ -33,12 +55,14 @@ pub fn build(b: *std.Build) void {
         "Link mode for libthedict (static or dynamic, default: static)",
     ) orelse .static;
 
+    const sqlite_obj = buildSqliteObject(b, target);
+
     const core_mod = b.addModule("thedict", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
-    configureSqlite(b, core_mod);
+    configureSqlite(b, core_mod, sqlite_obj);
 
     // 1. C ABI library (`libthedict.a` or `libthedict.so` / `libthedict.dylib`)
     const c_mod = b.createModule(.{
