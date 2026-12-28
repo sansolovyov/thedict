@@ -31,11 +31,15 @@ public struct DictionaryRootView: View {
         self.store = store
     }
 
+    private var enabledDictionaries: [DictionaryInfo] {
+        store.dictionaries.filter(\.enabled)
+    }
+
     public var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
                 searchHeader
-                dictionaryFilterStrip
+                activeDictionaryFilterBar
                 Divider()
                 contentArea
             }
@@ -155,6 +159,10 @@ public struct DictionaryRootView: View {
                     .accessibilityLabel("Clear Search")
                     .accessibilityIdentifier("clear-search-button")
                 }
+
+                if enabledDictionaries.count >= 2 {
+                    dictionaryFilterMenu
+                }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
@@ -218,39 +226,76 @@ public struct DictionaryRootView: View {
         .padding(.vertical, 10)
     }
 
-    // MARK: - Dictionary.app-style Filter Strip
+    // MARK: - Dictionary Filter Menu & Active Filter Chip
 
-    private var dictionaryFilterStrip: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                filterPill(id: "all", title: "All", isSelected: store.selectedDictId == nil) {
-                    Task { await store.selectDictionaryFilter(nil) }
+    private var dictionaryFilterMenu: some View {
+        Menu {
+            Button {
+                Task { await store.selectDictionaryFilter(nil) }
+            } label: {
+                if store.selectedDictId == nil {
+                    Label("All Dictionaries", systemImage: "checkmark")
+                } else {
+                    Text("All Dictionaries")
                 }
-                ForEach(store.dictionaries.filter(\.enabled)) { dict in
-                    filterPill(id: dict.id, title: dict.shortTitle, isSelected: store.selectedDictId == dict.id) {
-                        Task { await store.selectDictionaryFilter(dict.id) }
+            }
+
+            ForEach(enabledDictionaries) { dict in
+                Button {
+                    Task { await store.selectDictionaryFilter(dict.id) }
+                } label: {
+                    if store.selectedDictId == dict.id {
+                        Label(dict.title, systemImage: "checkmark")
+                    } else {
+                        Text(dict.title)
                     }
                 }
+            }
+        } label: {
+            Image(systemName: store.selectedDictId == nil
+                  ? "line.3.horizontal.decrease.circle"
+                  : "line.3.horizontal.decrease.circle.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(store.selectedDictId == nil ? Color.secondary : Color.accentColor)
+                .frame(width: 24, height: 24)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Filter Dictionary")
+        .accessibilityIdentifier("dictionary-filter-menu")
+    }
+
+    @ViewBuilder
+    private var activeDictionaryFilterBar: some View {
+        if let selectedId = store.selectedDictId,
+           let selectedDict = store.dictionaries.first(where: { $0.id == selectedId }) {
+            HStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Image(systemName: "line.3.horizontal.decrease")
+                        .font(.system(size: 11, weight: .semibold))
+                    Text(selectedDict.shortTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                    Button {
+                        Task { await store.selectDictionaryFilter(nil) }
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .font(.system(size: 14))
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear Dictionary Filter")
+                    .accessibilityIdentifier("clear-dictionary-filter")
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 4)
+                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                .foregroundStyle(Color.accentColor)
+
+                Spacer(minLength: 0)
             }
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
         }
-    }
-
-    private func filterPill(id: String, title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Text(title)
-                .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .background(
-                    isSelected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.10),
-                    in: Capsule()
-                )
-                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-        }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier("filter-pill-\(id)")
     }
 
     // MARK: - Main Content Area

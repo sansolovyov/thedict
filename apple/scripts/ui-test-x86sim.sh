@@ -4,11 +4,11 @@ set -euo pipefail
 # Automated end-to-end iOS UI test suite for TheDictApp running on x86sim (Linux).
 #
 # Covers:
-#   1. Search & multi-dictionary snippets + filter pill narrowing
+#   1. Search & multi-dictionary snippets + filter menu & dismissible active-filter chip
 #   2. Article view + entry:// cross-reference navigation + Back stack
 #   3. Bookmarks & Recent history
 #   4. Appearance (Sepia + A+) persistence across relaunch + Auto dark mode
-#   5. Dictionary management (toggle off -> filter strip updates) + zero crashes in logs
+#   5. Dictionary management (toggle off -> filter menu hides) + zero crashes in logs
 
 export PATH="$HOME/.local/share/swiftly/bin:$HOME/.local/bin:$PATH"
 export APPIMAGE_EXTRACT_AND_RUN=1
@@ -292,15 +292,15 @@ BETA_ID="$(python3 -c 'import json,sys; ds=json.loads(sys.argv[1]); print(next(d
 echo "    seeded dicts: Alpha Lexicon ($ALPHA_ID), Beta Reference ($BETA_ID)"
 
 # ------------------------------------------------------------------------------
-# Flow 1: Search & multi-dict snippets + filter pill narrowing
+# Flow 1: Search & multi-dict snippets + filter menu & active-filter chip
 # ------------------------------------------------------------------------------
-log "Flow 1: Search & multi-dict snippets + filter pill"
+log "Flow 1: Search & multi-dict snippets + filter menu"
 sim launch --terminate-running-process "$BUNDLE_ID" >/dev/null
-SNAP="$(wait_for_text "filter-pill-$BETA_ID" 20 "app launch & initial state loaded")"
+SNAP="$(wait_for_text "dictionary-filter-menu" 20 "app launch & initial state loaded")"
 assert_contains "$SNAP" "search-field" "Search field visible"
-assert_contains "$SNAP" "filter-pill-all" "All filter pill visible"
-assert_contains "$SNAP" "filter-pill-$ALPHA_ID" "Alpha filter pill visible"
-assert_contains "$SNAP" "filter-pill-$BETA_ID" "Beta filter pill visible"
+assert_contains "$SNAP" "dictionary-filter-menu" "Dictionary filter menu visible"
+assert_not_contains "$SNAP" "filter-pill-" "No permanent dictionary filter pill strip shown"
+assert_not_contains "$SNAP" "clear-dictionary-filter" "No active filter chip shown by default"
 assert_contains "$SNAP" "dictionaries-button" "Dictionaries button accessible"
 assert_contains "$SNAP" "bookmarks-button" "Bookmarks button accessible"
 
@@ -310,19 +310,27 @@ SNAP="$(wait_for_text "Malus domestica" 10 "multi-dict search results")"
 assert_contains "$SNAP" "crisp orchard fruit" "Alpha Lexicon snippet shown"
 assert_contains "$SNAP" "Malus domestica" "Beta Reference snippet shown"
 assert_contains "$SNAP" "clear-search-button" "Clear Search button visible"
+assert_not_contains "$SNAP" "clear-dictionary-filter" "No active filter chip during unfiltered search"
 shot "01-search-multi-dict.png"
 
-# Filter to Beta Reference only
-tap_by_substr "$SNAP" "filter-pill-$BETA_ID" "Beta Reference filter pill"
+# Open filter menu and narrow to Beta Reference only
+tap_by_substr "$SNAP" "dictionary-filter-menu" "Filter Dictionary menu"
+SNAP="$(wait_for_text "All Dictionaries" 10 "dictionary filter menu opened")"
+assert_contains "$SNAP" "Alpha Lexicon" "Alpha Lexicon listed in filter menu"
+assert_contains "$SNAP" "Beta Reference" "Beta Reference listed in filter menu"
+tap_by_substr "$SNAP" "Beta Reference" "Beta Reference menu item"
+SNAP="$(wait_for_text "clear-dictionary-filter" 10 "active filter chip shown")"
 sleep 0.5
 SNAP="$(snap)"
 assert_contains "$SNAP" "Malus domestica" "Beta Reference result still shown after filtering"
 assert_not_contains "$SNAP" "crisp orchard fruit" "Alpha Lexicon result hidden when filtered to Beta"
+assert_contains "$SNAP" "clear-dictionary-filter" "Clear Dictionary Filter button visible"
 
-# Switch back to All
-tap_by_substr "$SNAP" "filter-pill-all" "All filter pill"
-SNAP="$(wait_for_text "crisp orchard fruit" 10 "All filter restores Alpha result")"
+# Clear active dictionary filter chip -> restores all dictionaries
+tap_by_substr "$SNAP" "clear-dictionary-filter" "Clear Dictionary Filter chip"
+SNAP="$(wait_for_text "crisp orchard fruit" 10 "clearing filter restores Alpha result")"
 assert_contains "$SNAP" "Malus domestica" "Beta result still shown under All"
+assert_not_contains "$SNAP" "clear-dictionary-filter" "Active filter chip dismissed after clearing"
 
 # ------------------------------------------------------------------------------
 # Flow 2: Article view + entry:// navigation + Back stack
@@ -432,9 +440,8 @@ tap_by_substr "$SNAP" "Beta Reference" "Beta Reference toggle"
 sleep 0.5
 SNAP="$(snap)"
 tap_by_substr "$SNAP" '"Done"' "Done button"
-SNAP="$(wait_for_text "filter-pill-all" 10 "returned to main view after closing Dictionaries")"
-assert_contains "$SNAP" "filter-pill-$ALPHA_ID" "Alpha Lexicon filter pill still visible"
-assert_not_contains "$SNAP" "filter-pill-$BETA_ID" "Beta Reference filter pill removed after toggling off"
+SNAP="$(wait_for_text "dictionaries-button" 10 "returned to main view after closing Dictionaries")"
+assert_not_contains "$SNAP" "dictionary-filter-menu" "Filter menu hidden when fewer than 2 dictionaries enabled"
 shot "08-after-toggle-dict.png"
 
 # Check logs for crashes
