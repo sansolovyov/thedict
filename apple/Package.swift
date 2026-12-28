@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "TheDictCore", targets: ["TheDictCore"]),
         .library(name: "TheDictUI", targets: ["TheDictUI"]),
         .library(name: "TheDictApp", targets: ["TheDictApp"]),
+        .executable(name: "TheDictMac", targets: ["TheDictMac"]),
     ],
     targets: [
         // Binary XCFramework built from `../core` by:
@@ -30,6 +31,10 @@ let package = Package(
         ),
         .target(
             name: "TheDictApp",
+            dependencies: ["TheDictUI"]
+        ),
+        .executableTarget(
+            name: "TheDictMac",
             dependencies: ["TheDictUI"]
         ),
     ]

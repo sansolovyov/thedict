@@ -10,6 +10,7 @@ zig-out/
 DerivedData/
 *.xcframework/
 apple/.xcframework-build*
+apple/build/
 apple/xtool/
 .xtool-tmp/
 

@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+APPLE_DIR="$ROOT_DIR/apple"
+XCF_PATH="$APPLE_DIR/Frameworks/TheDictCore.xcframework"
+BUILD_DIR="$APPLE_DIR/build"
+APP_BUNDLE="$BUILD_DIR/TheDict.app"
+ZIP_PATH="$BUILD_DIR/TheDict-macOS-arm64.zip"
+
+if [[ ! -d "$XCF_PATH" ]]; then
+    echo "==> TheDictCore.xcframework not found; running build-xcframework.sh..."
+    "$APPLE_DIR/scripts/build-xcframework.sh"
+fi
+
+echo "==> Building TheDictMac (release)..."
+(cd "$APPLE_DIR" && swift build -c release --product TheDictMac)
+BIN_DIR="$(cd "$APPLE_DIR" && swift build -c release --product TheDictMac --show-bin-path)"
+BIN_PATH="$BIN_DIR/TheDictMac"
+
+if [[ ! -x "$BIN_PATH" ]]; then
+    echo "error: expected built binary at $BIN_PATH" >&2
+    exit 1
+fi
+
+echo "==> Assembling $APP_BUNDLE..."
+rm -rf "$APP_BUNDLE" "$ZIP_PATH"
+mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
+
+cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/TheDict"
+chmod +x "$APP_BUNDLE/Contents/MacOS/TheDict"
+
+cat <<'EOF' > "$APP_BUNDLE/Contents/Info.plist"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>TheDict</string>
+    <key>CFBundleExecutable</key>
+    <string>TheDict</string>
+    <key>CFBundleIdentifier</key>
+    <string>org.thedict.TheDict</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>TheDict</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.1.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSPrincipalClass</key>
+    <string>NSApplication</string>
+</dict>
+</plist>
+EOF
+
+echo "==> Ad-hoc signing $APP_BUNDLE..."
+codesign --force --deep --sign - "$APP_BUNDLE"
+codesign --verify --deep --strict "$APP_BUNDLE"
+
+echo "==> Packaging $ZIP_PATH..."
+ditto -c -k --keepParent "$APP_BUNDLE" "$ZIP_PATH"
+
+echo "==> Done: $ZIP_PATH"

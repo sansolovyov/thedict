@@ -83,7 +83,7 @@ jobs:
           if-no-files-found: error
 
   ios-macos:
-    name: iOS App & XCFramework (macOS, no secrets)
+    name: iOS/macOS Apps & XCFramework (macOS, no secrets)
     runs-on: macos-15
     steps:
       - name: Checkout
@@ -128,6 +128,16 @@ jobs:
           fi
           ls -lh xtool/
 
+      - name: Build macOS TheDict.app bundle
+        run: |
+          set -o pipefail
+          if ! ./apple/scripts/build-macos-app.sh 2>&1 | tee /tmp/macos-app.log; then
+            err="$(tail -n 20 /tmp/macos-app.log | tr '\n' ' ' | sed 's/%/%25/g')"
+            echo "::error title=build-macos-app.sh failed::${err}"
+            exit 1
+          fi
+          ls -lh apple/build/
+
       - name: Upload TheDictCore.xcframework
         uses: actions/upload-artifact@v7
         with:
@@ -140,6 +150,13 @@ jobs:
         with:
           name: TheDictApp-ios-unsigned
           path: apple/xtool/*.ipa
+          if-no-files-found: error
+
+      - name: Upload macOS TheDict.app bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: TheDict-macOS-arm64
+          path: apple/build/TheDict-macOS-arm64.zip
           if-no-files-found: error
 
   ios-linux:
@@ -180,6 +197,7 @@ jobs:
         run: |
           bash -n apple/scripts/build-ios-linux.sh
           bash -n apple/scripts/build-xcframework.sh
+          bash -n apple/scripts/build-macos-app.sh
 
       # Full Linux-to-iOS compilation requires Apple's Darwin Swift SDK
       # (`darwin.artifactbundle`), which cannot be redistributed publicly.
