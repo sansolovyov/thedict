@@ -16,16 +16,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install toolchain via mise (Zig 0.17.1)
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@v5
 
       - name: Verify Zig version
         run: zig version
 
       - name: Cache Zig global & local caches
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/zig
@@ -76,7 +76,7 @@ jobs:
           rm -rf /tmp/thedict_c11_smoke /tmp/thedict_c11_smoke.c /tmp/thedict-c11-smoke
 
       - name: Upload Linux core artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: thedict-core-linux-x86_64
           path: core/zig-out/
@@ -87,13 +87,13 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Zig via mise
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@v5
 
       - name: Cache Zig global & local caches
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/zig
@@ -129,14 +129,14 @@ jobs:
           ls -lh xtool/
 
       - name: Upload TheDictCore.xcframework
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: TheDictCore-xcframework
           path: apple/Frameworks/TheDictCore.xcframework
           if-no-files-found: error
 
       - name: Upload unsigned iOS IPA
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: TheDictApp-ios-unsigned
           path: apple/xtool/*.ipa
@@ -151,13 +151,13 @@ jobs:
       XTOOL_VERSION: "1.26.0"
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Zig via mise
-        uses: jdx/mise-action@v2
+        uses: jdx/mise-action@v5
 
       - name: Cache Zig global & local caches
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cache/zig
@@ -208,7 +208,7 @@ jobs:
       - name: Cache Darwin Swift SDK
         if: steps.sdk_check.outputs.available == 'true'
         id: sdk_cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.swiftpm/swift-sdks/darwin.artifactbundle
           key: darwin-swift-sdk-v1
