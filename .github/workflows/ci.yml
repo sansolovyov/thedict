@@ -148,15 +148,15 @@ jobs:
       - name: Upload unsigned iOS IPA
         uses: actions/upload-artifact@v7
         with:
-          name: TheDictApp-ios-unsigned
-          path: apple/xtool/*.ipa
+          path: apple/xtool/TheDictApp.ipa
+          archive: false
           if-no-files-found: error
 
       - name: Upload macOS TheDict.app bundle
         uses: actions/upload-artifact@v7
         with:
-          name: TheDict-macOS-arm64
           path: apple/build/TheDict-macOS-arm64.zip
+          archive: false
           if-no-files-found: error
 
   ios-linux:
