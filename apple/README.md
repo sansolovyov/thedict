@@ -9,6 +9,7 @@ Swift Package (`TheDictCore`, `TheDictUI`, `TheDictApp`) wrapping the Zig `libth
 - `Sources/TheDictApp/TheDictApp.swift` — `@main` SwiftUI app entry point hosting `TheDictSampleAppView`.
 - `scripts/build-ios-linux.sh` — Cross-compiles `libthedict.a` for `aarch64-ios` on Linux using Zig + `xtool`'s Darwin Swift SDK (`iPhoneOS.sdk`) and assembles `Frameworks/TheDictCore.xcframework` without needing macOS or `xcodebuild`.
 - `scripts/build-xcframework.sh` — macOS script building a multi-slice XCFramework (`ios-arm64`, `ios-arm64-simulator`, `macos-arm64`) via `xcodebuild`.
+- `scripts/ui-test-x86sim.sh` — End-to-end iOS UI test suite running `TheDictApp.app` on the `x86sim` iPhone simulator on Linux (builds core + app, seeds two synthetic StarDict dictionaries, asserts search/filtering, `entry://` navigation & back stack, bookmarks & history, appearance persistence & dark mode, and dictionary management, and saves screenshots).
 
 ## Building for iOS on Linux (`xtool`)
 
@@ -60,6 +61,21 @@ You can override the SDK path or Zig optimization mode if needed:
 ```bash
 ./apple/scripts/build-ios-linux.sh --sdk /path/to/iPhoneOS.sdk --optimize ReleaseFast
 ```
+
+### 4. End-to-End iOS UI Tests on Linux (`x86sim`)
+
+If [`x86sim`](https://github.com/x86sim/x86sim) is installed with a simulator device (default name `thedict`), run the automated end-to-end UI test suite:
+
+```bash
+./apple/scripts/ui-test-x86sim.sh
+```
+
+Options:
+- `--phone <name>` — Simulator device name (default: `thedict`)
+- `--out <dir>` — Output directory for screenshots (default: `/tmp/thedict-ui-test-shots`)
+- `--skip-build` — Reuse existing `thedict` CLI, `TheDictCore.xcframework`, and `apple/xtool/TheDictApp.app`
+
+The script seeds two self-contained synthetic StarDict dictionaries (including `entry://` cross-references and sibling `.css`), drives all core user flows through `x86sim`, checks `x86sim logs org.thedict.TheDict` for zero crashes, and exits non-zero on any failed assertion.
 
 ## Building on macOS / Xcode
 

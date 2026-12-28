@@ -113,6 +113,7 @@ public struct DictionaryRootView: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("Back")
+                .accessibilityIdentifier("back-button")
             }
 
             HStack(spacing: 8) {
@@ -132,6 +133,7 @@ public struct DictionaryRootView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 17, weight: .medium))
                 .focused($searchFocused)
+                .accessibilityIdentifier("search-field")
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
@@ -150,6 +152,8 @@ public struct DictionaryRootView: View {
                             .foregroundStyle(.tertiary)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Clear Search")
+                    .accessibilityIdentifier("clear-search-button")
                 }
             }
             .padding(.horizontal, 12)
@@ -157,16 +161,18 @@ public struct DictionaryRootView: View {
             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             if let lookup = store.currentLookup, lookup.found {
+                let isBookmarked = lookup.entries.first?.bookmarked ?? false
                 Button {
                     Task { await store.toggleCurrentBookmark() }
                 } label: {
-                    let isBookmarked = lookup.entries.first?.bookmarked ?? false
                     Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
                         .font(.system(size: 17))
                         .foregroundStyle(isBookmarked ? .orange : .primary)
                         .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(isBookmarked ? "Remove Bookmark" : "Add Bookmark")
+                .accessibilityIdentifier("bookmark-toggle-button")
 
                 Button {
                     showAppearancePopover.toggle()
@@ -176,6 +182,8 @@ public struct DictionaryRootView: View {
                         .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Appearance")
+                .accessibilityIdentifier("appearance-button")
                 .popover(isPresented: $showAppearancePopover) {
                     appearanceControls
                         .padding()
@@ -191,6 +199,8 @@ public struct DictionaryRootView: View {
                         .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Bookmarks")
+                .accessibilityIdentifier("bookmarks-button")
 
                 Button {
                     showDictionariesSheet = true
@@ -200,6 +210,8 @@ public struct DictionaryRootView: View {
                         .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Dictionaries")
+                .accessibilityIdentifier("dictionaries-button")
             }
         }
         .padding(.horizontal, 14)
@@ -211,11 +223,11 @@ public struct DictionaryRootView: View {
     private var dictionaryFilterStrip: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
-                filterPill(title: "All", isSelected: store.selectedDictId == nil) {
+                filterPill(id: "all", title: "All", isSelected: store.selectedDictId == nil) {
                     Task { await store.selectDictionaryFilter(nil) }
                 }
                 ForEach(store.dictionaries.filter(\.enabled)) { dict in
-                    filterPill(title: dict.shortTitle, isSelected: store.selectedDictId == dict.id) {
+                    filterPill(id: dict.id, title: dict.shortTitle, isSelected: store.selectedDictId == dict.id) {
                         Task { await store.selectDictionaryFilter(dict.id) }
                     }
                 }
@@ -225,7 +237,7 @@ public struct DictionaryRootView: View {
         }
     }
 
-    private func filterPill(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+    private func filterPill(id: String, title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(title)
                 .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
@@ -238,6 +250,7 @@ public struct DictionaryRootView: View {
                 .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
         }
         .buttonStyle(.plain)
+        .accessibilityIdentifier("filter-pill-\(id)")
     }
 
     // MARK: - Main Content Area
@@ -300,6 +313,8 @@ public struct DictionaryRootView: View {
                     }
                 }
                 .padding(.vertical, 3)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
@@ -323,6 +338,7 @@ public struct DictionaryRootView: View {
                                     .font(.system(size: 16))
                                 Spacer()
                             }
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
@@ -419,49 +435,59 @@ private struct DictionariesManagerView: View {
 
     var body: some View {
         NavigationStack {
-            List {
-                ForEach(store.dictionaries) { dict in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Toggle(isOn: Binding(
-                            get: { dict.enabled },
-                            set: { val in Task { await store.setDictionaryEnabled(dict, enabled: val) } }
-                        )) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(dict.title).font(.headline)
-                                HStack(spacing: 6) {
-                                    Text("\(dict.entryCount) entries")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                    Text(dict.sourceFormatLabel)
-                                        .font(.caption2.weight(.medium))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(.secondary.opacity(0.14), in: Capsule())
-                                        .foregroundStyle(.secondary)
+            Group {
+                if store.dictionaries.isEmpty {
+                    ContentUnavailableView(
+                        "No Dictionaries",
+                        systemImage: "books.vertical",
+                        description: Text("Import a dictionary file or folder using the + button above.")
+                    )
+                } else {
+                    List {
+                        ForEach(store.dictionaries) { dict in
+                            VStack(alignment: .leading, spacing: 6) {
+                                Toggle(isOn: Binding(
+                                    get: { dict.enabled },
+                                    set: { val in Task { await store.setDictionaryEnabled(dict, enabled: val) } }
+                                )) {
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(dict.title).font(.headline)
+                                        HStack(spacing: 6) {
+                                            Text("\(dict.entryCount) entries")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                            Text(dict.sourceFormatLabel)
+                                                .font(.caption2.weight(.medium))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(.secondary.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                }
+
+                                Picker("Styling", selection: Binding(
+                                    get: { TheDictCssMode(rawValue: dict.cssMode) ?? .dictWithTheme },
+                                    set: { mode in Task { await store.setDictionaryCssMode(dict, mode: mode) } }
+                                )) {
+                                    ForEach(TheDictCssMode.allCases, id: \.self) { m in
+                                        Text(shortCssModeLabel(m)).tag(m)
+                                    }
+                                }
+                                .pickerStyle(.menu)
+                                .font(.caption)
+                            }
+                            .padding(.vertical, 4)
+                            .swipeActions {
+                                Button("Delete", role: .destructive) {
+                                    Task { await store.removeDictionary(dict) }
                                 }
                             }
                         }
-
-                        Picker("Styling", selection: Binding(
-                            get: { TheDictCssMode(rawValue: dict.cssMode) ?? .dictWithTheme },
-                            set: { mode in Task { await store.setDictionaryCssMode(dict, mode: mode) } }
-                        )) {
-                            ForEach(TheDictCssMode.allCases, id: \.self) { m in
-                                Text(m.label).tag(m)
-                            }
-                        }
-                        .pickerStyle(.menu)
-                        .font(.caption)
-                    }
-                    .padding(.vertical, 4)
-                    .swipeActions {
-                        Button("Delete", role: .destructive) {
-                            Task { await store.removeDictionary(dict) }
+                        .onMove { from, to in
+                            Task { await store.moveDictionaries(from: from, to: to) }
                         }
                     }
-                }
-                .onMove { from, to in
-                    Task { await store.moveDictionaries(from: from, to: to) }
                 }
             }
             .navigationTitle("Dictionaries")
@@ -486,6 +512,14 @@ private struct DictionariesManagerView: View {
                     }
                 }
             }
+        }
+    }
+
+    private func shortCssModeLabel(_ mode: TheDictCssMode) -> String {
+        switch mode {
+        case .dictWithTheme: return "Dict + Theme"
+        case .unified: return "Unified"
+        case .dictRaw: return "Original CSS"
         }
     }
 }
@@ -517,6 +551,8 @@ private struct BookmarksHistoryView: View {
                                         .lineLimit(2)
                                 }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                     }
