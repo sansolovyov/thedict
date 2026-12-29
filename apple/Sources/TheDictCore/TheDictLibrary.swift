@@ -191,7 +191,73 @@ public actor TheDictLibrary {
         }
     }
 
+    // MARK: - Groups
+
+    public func listGroups() throws -> [DictionaryGroup] {
+        let h = handle
+        let json = try Self.callString { err in
+            thedict_list_groups(h, &err)
+        }
+        return try decode([DictionaryGroup].self, from: json)
+    }
+
+    public func saveGroup(
+        id: String? = nil,
+        name: String,
+        icon: String = "",
+        dictIds: [String]
+    ) throws -> DictionaryGroup {
+        let h = handle
+        let cStrings = dictIds.map { strdup($0) }
+        defer { cStrings.forEach { free($0) } }
+        let constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+
+        let json = try Self.withOptionalCString(id) { cId in
+            try name.withCString { cName in
+                try icon.withCString { cIcon in
+                    if constPtrs.isEmpty {
+                        return try Self.callString { err in
+                            thedict_save_group(h, cId, cName, cIcon, nil, 0, &err)
+                        }
+                    }
+                    return try constPtrs.withUnsafeBufferPointer { buf in
+                        try Self.callString { err in
+                            thedict_save_group(h, cId, cName, cIcon, buf.baseAddress, buf.count, &err)
+                        }
+                    }
+                }
+            }
+        }
+        return try decode(DictionaryGroup.self, from: json)
+    }
+
+    public func deleteGroup(id: String) throws {
+        let h = handle
+        try id.withCString { cId in
+            try Self.callStatus { err in
+                thedict_delete_group(h, cId, &err)
+            }
+        }
+    }
+
+    public func setGroupOrder(_ groupIds: [String]) throws {
+        guard !groupIds.isEmpty else { return }
+        let h = handle
+        let cStrings = groupIds.map { strdup($0) }
+        defer { cStrings.forEach { free($0) } }
+        let constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+        try constPtrs.withUnsafeBufferPointer { buf in
+            try Self.callStatus { err in
+                thedict_set_group_order(h, buf.baseAddress, buf.count, &err)
+            }
+        }
+    }
+
     // MARK: - Search & Lookup
+
+    public func search(query: String, scope: SearchScope, limit: UInt32 = 40) throws -> [SearchHit] {
+        try search(query: query, dictId: scope.rawFilter, limit: limit)
+    }
 
     public func search(query: String, dictId: String? = nil, limit: UInt32 = 40) throws -> [SearchHit] {
         let hits = try searchCore(query: query, dictId: dictId, limit: limit, extraLemmas: [])
@@ -304,6 +370,15 @@ public actor TheDictLibrary {
                 thedict_drop_fulltext_index(h, id, &err)
             }
         }
+    }
+
+    public func lookup(
+        query: String,
+        scope: SearchScope,
+        theme: TheDictTheme = .light,
+        fontScale: Float = 1.0
+    ) throws -> LookupResult {
+        try lookup(query: query, dictId: scope.rawFilter, theme: theme, fontScale: fontScale)
     }
 
     public func lookup(

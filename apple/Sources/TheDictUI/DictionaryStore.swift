@@ -6,6 +6,7 @@ import TheDictCore
 @Observable
 public final class DictionaryStore {
     public private(set) var dictionaries: [DictionaryInfo] = []
+    public private(set) var groups: [DictionaryGroup] = []
     public private(set) var searchHits: [SearchHit] = []
     public private(set) var history: [HistoryItem] = []
     public private(set) var bookmarks: [BookmarkItem] = []
@@ -20,8 +21,22 @@ public final class DictionaryStore {
 
     public var query: String = ""
     public var searchMode: SearchMode = .headwords
-    /// `nil` means "All enabled dictionaries" (like macOS Dictionary.app's All tab).
-    public var selectedDictId: String? = nil
+    /// Active search/lookup scope (`all`, a `group`, or a single `dictionary`), persisted across launches.
+    public var selectedScope: SearchScope {
+        didSet {
+            if let raw = selectedScope.rawFilter {
+                userDefaults.set(raw, forKey: Self.selectedScopeKey)
+            } else {
+                userDefaults.removeObject(forKey: Self.selectedScopeKey)
+            }
+        }
+    }
+
+    /// Compatibility accessor for single-dictionary filtering (`nil` for `.all` or `.group`).
+    public var selectedDictId: String? {
+        get { selectedScope.dictId }
+        set { selectedScope = newValue.map(SearchScope.dictionary) ?? .all }
+    }
     public var themePreference: ThemePreference {
         didSet {
             userDefaults.set(themePreference.rawValue, forKey: Self.themePreferenceKey)
@@ -58,10 +73,12 @@ public final class DictionaryStore {
 
     private static let themePreferenceKey = "thedict.themePreference"
     private static let fontScaleKey = "thedict.fontScale"
+    private static let selectedScopeKey = "thedict.selectedScope"
 
     public init(library: TheDictLibrary, userDefaults: UserDefaults = .standard) {
         self.library = library
         self.userDefaults = userDefaults
+        self.selectedScope = SearchScope(rawFilter: userDefaults.string(forKey: Self.selectedScopeKey))
         if let rawPref = userDefaults.string(forKey: Self.themePreferenceKey),
            let pref = ThemePreference(rawValue: rawPref) {
             self.themePreference = pref
@@ -83,10 +100,27 @@ public final class DictionaryStore {
     public func loadInitialState() async {
         do {
             dictionaries = try await library.listDictionaries()
+            groups = try await library.listGroups()
             history = try await library.listHistory(limit: 50)
             bookmarks = try await library.listBookmarks(limit: 200)
+            validateSelectedScope()
         } catch {
             errorMessage = error.localizedDescription
+        }
+    }
+
+    private func validateSelectedScope() {
+        switch selectedScope {
+        case .all:
+            break
+        case .group(let id):
+            if !groups.contains(where: { $0.id == id }) {
+                selectedScope = .all
+            }
+        case .dictionary(let id):
+            if !dictionaries.contains(where: { $0.id == id }) {
+                selectedScope = .all
+            }
         }
     }
 
@@ -154,7 +188,8 @@ public final class DictionaryStore {
             return
         }
 
-        let dictFilter = selectedDictId
+        let scope = selectedScope
+        let dictFilter = scope.rawFilter
         let mode = searchMode
 
         if mode == .fullText {
@@ -166,7 +201,7 @@ public final class DictionaryStore {
                 let latest = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !latest.isEmpty else { return }
                 do {
-                    let hits = try await library.searchFullText(query: latest, dictId: self.selectedDictId, limit: 40)
+                    let hits = try await library.searchFullText(query: latest, dictId: self.selectedScope.rawFilter, limit: 40)
                     guard !Task.isCancelled else { return }
                     self.isAutoFullTextFallback = false
                     self.searchHits = hits
@@ -176,13 +211,12 @@ public final class DictionaryStore {
             }
             return
         }
-
         let delayMs = Self.isWildcardQuery(trimmed) ? 90 : 35
         searchTask = Task {
             try? await Task.sleep(for: .milliseconds(delayMs))
             guard !Task.isCancelled else { return }
             do {
-                let hits = try await library.search(query: trimmed, dictId: dictFilter, limit: 40)
+                let hits = try await library.search(query: trimmed, scope: scope, limit: 40)
                 guard !Task.isCancelled else { return }
                 if !hits.isEmpty || Self.isWildcardQuery(trimmed) || trimmed.count < 2 || self.targetDictionaries(for: dictFilter).isEmpty {
                     self.isAutoFullTextFallback = false
@@ -218,14 +252,18 @@ public final class DictionaryStore {
         await openWord(trimmed)
     }
 
-    public func selectDictionaryFilter(_ dictId: String?) async {
-        selectedDictId = dictId
+    public func selectScope(_ scope: SearchScope) async {
+        selectedScope = scope
         if let active = currentLookup?.query, !active.isEmpty {
             await openWord(active, pushHistory: false)
         }
         if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             updateQuery(query)
         }
+    }
+
+    public func selectDictionaryFilter(_ dictId: String?) async {
+        await selectScope(dictId.map(SearchScope.dictionary) ?? .all)
     }
 
     public func openWord(_ word: String, pushHistory: Bool = true) async {
@@ -243,14 +281,14 @@ public final class DictionaryStore {
         do {
             let res = try await library.lookup(
                 query: trimmed,
-                dictId: selectedDictId,
+                scope: selectedScope,
                 theme: effectiveTheme,
                 fontScale: fontScale
             )
             currentLookup = res
             if res.found {
                 let historyWord = res.resolvedLemmas.isEmpty ? trimmed : (res.entries.first?.headword ?? trimmed)
-                try? await library.addHistory(word: historyWord, dictId: selectedDictId ?? "")
+                try? await library.addHistory(word: historyWord, dictId: selectedScope.dictId ?? "")
                 history = (try? await library.listHistory(limit: 50)) ?? history
             }
         } catch {
@@ -267,13 +305,13 @@ public final class DictionaryStore {
             collapsedDictIds.removeAll()
         }
         do {
-            // In "All" mode, show matching entries across all enabled dictionaries (like Dictionary.app);
+            // In "All" or Group mode, show matching entries across all dictionaries in scope;
             // when filtered to a single dictionary or opening a body-text match, render the exact tapped article.
             let res: LookupResult
-            if selectedDictId == nil && !hit.isBodyMatch {
+            if !selectedScope.isSingleDictionary && !hit.isBodyMatch {
                 res = try await library.lookup(
                     query: hit.word,
-                    dictId: nil,
+                    scope: selectedScope,
                     theme: effectiveTheme,
                     fontScale: fontScale
                 )
@@ -475,7 +513,53 @@ public final class DictionaryStore {
         do {
             try await library.removeDictionary(dictId: dict.id, deleteFile: true)
             dictionaries = try await library.listDictionaries()
-            if selectedDictId == dict.id { selectedDictId = nil }
+            groups = try await library.listGroups()
+            if selectedScope == .dictionary(dict.id) {
+                await selectScope(.all)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    @discardableResult
+    public func saveGroup(
+        id: String? = nil,
+        name: String,
+        icon: String = "",
+        dictIds: [String]
+    ) async -> DictionaryGroup? {
+        do {
+            let saved = try await library.saveGroup(id: id, name: name, icon: icon, dictIds: dictIds)
+            groups = try await library.listGroups()
+            if selectedScope == .group(saved.id) {
+                await selectScope(selectedScope)
+            }
+            return saved
+        } catch {
+            errorMessage = error.localizedDescription
+            return nil
+        }
+    }
+
+    public func deleteGroup(_ group: DictionaryGroup) async {
+        do {
+            try await library.deleteGroup(id: group.id)
+            groups = try await library.listGroups()
+            if selectedScope == .group(group.id) {
+                await selectScope(.all)
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func moveGroups(from offsets: IndexSet, to destination: Int) async {
+        var reordered = groups
+        reordered.move(fromOffsets: offsets, toOffset: destination)
+        groups = reordered
+        do {
+            try await library.setGroupOrder(reordered.map(\.id))
         } catch {
             errorMessage = error.localizedDescription
         }

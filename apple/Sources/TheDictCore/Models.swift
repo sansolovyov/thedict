@@ -182,6 +182,85 @@ public struct LemmaPackInfo: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+public struct DictionaryGroup: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public var name: String
+    public var icon: String
+    public var sortOrder: Int32
+    public var dictIds: [String]
+
+    public init(
+        id: String,
+        name: String,
+        icon: String = "",
+        sortOrder: Int32 = 0,
+        dictIds: [String] = []
+    ) {
+        self.id = id
+        self.name = name
+        self.icon = icon
+        self.sortOrder = sortOrder
+        self.dictIds = dictIds
+    }
+
+    public var resolvedIcon: String {
+        icon.isEmpty ? "folder" : icon
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, icon
+        case sortOrder = "sort_order"
+        case dictIds = "dict_ids"
+    }
+}
+
+public enum SearchScope: Hashable, Sendable, Codable {
+    case all
+    case group(String)
+    case dictionary(String)
+
+    public var rawFilter: String? {
+        switch self {
+        case .all: return nil
+        case .group(let id): return "group:\(id)"
+        case .dictionary(let id): return id
+        }
+    }
+
+    public init(rawFilter: String?) {
+        guard let raw = rawFilter, !raw.isEmpty else {
+            self = .all
+            return
+        }
+        if raw.hasPrefix("group:") {
+            let gid = String(raw.dropFirst("group:".count))
+            self = gid.isEmpty ? .all : .group(gid)
+        } else {
+            self = .dictionary(raw)
+        }
+    }
+
+    public var isAll: Bool {
+        if case .all = self { return true }
+        return false
+    }
+
+    public var isSingleDictionary: Bool {
+        if case .dictionary = self { return true }
+        return false
+    }
+
+    public var groupId: String? {
+        if case .group(let id) = self { return id }
+        return nil
+    }
+
+    public var dictId: String? {
+        if case .dictionary(let id) = self { return id }
+        return nil
+    }
+}
+
 public struct SearchHit: Codable, Identifiable, Hashable, Sendable {
     public let word: String
     public let normKey: String

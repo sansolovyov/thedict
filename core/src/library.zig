@@ -36,6 +36,34 @@ pub const DictRecord = struct {
     }
 };
 
+pub const GroupRecord = struct {
+    id: []u8,
+    name: []u8,
+    icon: []u8,
+    sort_order: i32,
+    dict_ids: [][]u8,
+
+    pub fn deinit(self: *GroupRecord, allocator: Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.name);
+        allocator.free(self.icon);
+        for (self.dict_ids) |d| allocator.free(d);
+        allocator.free(self.dict_ids);
+        self.* = undefined;
+    }
+};
+
+const FilterScope = union(enum) {
+    all_enabled,
+    single_dict: []const u8,
+    group: []const u8,
+};
+
+const TargetDict = struct {
+    dict: *OpenDict,
+    effective_order: i32,
+};
+
 const OpenDict = struct {
     record: DictRecord,
     reader: ?dict_db.Reader,
@@ -85,6 +113,7 @@ pub const Library = struct {
     db: sqlite.Db,
     dicts: std.ArrayList(OpenDict),
     lemma_packs: std.ArrayList(OpenLemmaPack),
+    groups: std.ArrayList(GroupRecord),
 
     pub fn open(allocator: Allocator, data_dir: []const u8) !*Library {
         const lib = try allocator.create(Library);
@@ -112,6 +141,7 @@ pub const Library = struct {
         try db.exec(
             \\PRAGMA journal_mode = WAL;
             \\PRAGMA synchronous = NORMAL;
+            \\PRAGMA foreign_keys = ON;
             \\CREATE TABLE IF NOT EXISTS dictionaries (
             \\    id            TEXT PRIMARY KEY,
             \\    path          TEXT NOT NULL,
@@ -136,6 +166,19 @@ pub const Library = struct {
             \\    form_count    INTEGER NOT NULL DEFAULT 0,
             \\    added_at      INTEGER NOT NULL
             \\);
+            \\CREATE TABLE IF NOT EXISTS groups (
+            \\    id            TEXT PRIMARY KEY,
+            \\    name          TEXT NOT NULL,
+            \\    icon          TEXT NOT NULL DEFAULT '',
+            \\    sort_order    INTEGER NOT NULL DEFAULT 0
+            \\);
+            \\CREATE TABLE IF NOT EXISTS group_dictionaries (
+            \\    group_id      TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+            \\    dict_id       TEXT NOT NULL REFERENCES dictionaries(id) ON DELETE CASCADE,
+            \\    sort_order    INTEGER NOT NULL DEFAULT 0,
+            \\    PRIMARY KEY (group_id, dict_id)
+            \\);
+            \\CREATE INDEX IF NOT EXISTS idx_group_dicts_order ON group_dictionaries(group_id, sort_order ASC);
             \\CREATE TABLE IF NOT EXISTS history (
             \\    id            INTEGER PRIMARY KEY AUTOINCREMENT,
             \\    word          TEXT NOT NULL,
@@ -164,14 +207,18 @@ pub const Library = struct {
             .db = db,
             .dicts = .empty,
             .lemma_packs = .empty,
+            .groups = .empty,
         };
 
         try lib.reloadDicts();
         try lib.reloadLemmaPacks();
+        try lib.reloadGroups();
         return lib;
     }
 
     pub fn close(self: *Library) void {
+        for (self.groups.items) |*g| g.deinit(self.allocator);
+        self.groups.deinit(self.allocator);
         for (self.dicts.items) |*d| d.deinit(self.allocator);
         self.dicts.deinit(self.allocator);
         for (self.lemma_packs.items) |*p| p.deinit(self.allocator);
@@ -467,6 +514,7 @@ pub const Library = struct {
         try stmt.bindText(1, dict_id);
         try stmt.execStep();
         try self.reloadDicts();
+        try self.reloadGroups();
 
         if (path_to_delete) |p| {
             fs_util.removeFile(self.allocator, p);
@@ -733,6 +781,220 @@ pub const Library = struct {
         return try out.toOwnedSlice(self.allocator);
     }
 
+    // --- Dictionary Groups ---
+
+    pub fn reloadGroups(self: *Library) !void {
+        for (self.groups.items) |*g| g.deinit(self.allocator);
+        self.groups.clearRetainingCapacity();
+
+        var g_stmt = try self.db.prepare(
+            "SELECT id, name, icon, sort_order FROM groups ORDER BY sort_order ASC, rowid ASC;",
+        );
+        defer g_stmt.deinit();
+
+        var d_stmt = try self.db.prepare(
+            "SELECT dict_id FROM group_dictionaries WHERE group_id = ?1 ORDER BY sort_order ASC, rowid ASC;",
+        );
+        defer d_stmt.deinit();
+
+        while (try g_stmt.step()) {
+            const gid = try self.allocator.dupe(u8, g_stmt.columnText(0));
+            errdefer self.allocator.free(gid);
+            const name = try self.allocator.dupe(u8, g_stmt.columnText(1));
+            errdefer self.allocator.free(name);
+            const icon = try self.allocator.dupe(u8, g_stmt.columnText(2));
+            errdefer self.allocator.free(icon);
+            const sort_order = g_stmt.columnInt(3);
+
+            var dict_ids: std.ArrayList([]u8) = .empty;
+            errdefer {
+                for (dict_ids.items) |d| self.allocator.free(d);
+                dict_ids.deinit(self.allocator);
+            }
+
+            d_stmt.reset();
+            try d_stmt.bindText(1, gid);
+            while (try d_stmt.step()) {
+                const did = try self.allocator.dupe(u8, d_stmt.columnText(0));
+                errdefer self.allocator.free(did);
+                try dict_ids.append(self.allocator, did);
+            }
+
+            try self.groups.append(self.allocator, .{
+                .id = gid,
+                .name = name,
+                .icon = icon,
+                .sort_order = sort_order,
+                .dict_ids = try dict_ids.toOwnedSlice(self.allocator),
+            });
+        }
+    }
+
+    fn nextUniqueGroupId(self: *Library, base_slug: []const u8) ![]u8 {
+        const effective_base = if (base_slug.len > 0) base_slug else "group";
+        var candidate = try self.allocator.dupe(u8, effective_base);
+        var suffix: usize = 2;
+        while (true) {
+            var exists = false;
+            for (self.groups.items) |g| {
+                if (std.mem.eql(u8, g.id, candidate)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) return candidate;
+            self.allocator.free(candidate);
+            candidate = try std.fmt.allocPrint(self.allocator, "{s}-{d}", .{ effective_base, suffix });
+            suffix += 1;
+        }
+    }
+
+    fn nextGroupSortOrder(self: *const Library) i32 {
+        var max_order: i32 = -1;
+        for (self.groups.items) |g| {
+            if (g.sort_order > max_order) max_order = g.sort_order;
+        }
+        return max_order + 1;
+    }
+
+    fn hasDictId(self: *const Library, dict_id: []const u8) bool {
+        for (self.dicts.items) |d| {
+            if (std.mem.eql(u8, d.record.id, dict_id)) return true;
+        }
+        return false;
+    }
+
+    pub fn listGroupsJson(self: *Library) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+
+        try w.writeByte('[');
+        for (self.groups.items, 0..) |*g, i| {
+            if (i > 0) try w.writeByte(',');
+            try writeGroupRecordJson(w, g);
+        }
+        try w.writeByte(']');
+        return try out.toOwnedSlice();
+    }
+
+    pub fn saveGroupJson(
+        self: *Library,
+        id_opt: ?[]const u8,
+        name: []const u8,
+        icon: []const u8,
+        dict_ids: []const []const u8,
+    ) ![]u8 {
+        const trimmed_name = std.mem.trim(u8, name, " \t\r\n");
+        if (trimmed_name.len == 0) return error.InvalidArgument;
+
+        var group_id_owned: ?[]u8 = null;
+        defer if (group_id_owned) |g| self.allocator.free(g);
+
+        const group_id: []const u8 = if (id_opt) |provided| blk: {
+            if (provided.len > 0) break :blk provided;
+            const slug = try text.slugify(self.allocator, trimmed_name);
+            defer self.allocator.free(slug);
+            group_id_owned = try self.nextUniqueGroupId(slug);
+            break :blk group_id_owned.?;
+        } else blk: {
+            const slug = try text.slugify(self.allocator, trimmed_name);
+            defer self.allocator.free(slug);
+            group_id_owned = try self.nextUniqueGroupId(slug);
+            break :blk group_id_owned.?;
+        };
+
+        var exists = false;
+        for (self.groups.items) |g| {
+            if (std.mem.eql(u8, g.id, group_id)) {
+                exists = true;
+                break;
+            }
+        }
+
+        try self.db.exec("BEGIN TRANSACTION;");
+        errdefer self.db.exec("ROLLBACK;") catch {};
+
+        if (exists) {
+            var upd = try self.db.prepare("UPDATE groups SET name = ?1, icon = ?2 WHERE id = ?3;");
+            defer upd.deinit();
+            try upd.bindText(1, trimmed_name);
+            try upd.bindText(2, icon);
+            try upd.bindText(3, group_id);
+            try upd.execStep();
+        } else {
+            var ins = try self.db.prepare(
+                "INSERT INTO groups (id, name, icon, sort_order) VALUES (?1, ?2, ?3, ?4);",
+            );
+            defer ins.deinit();
+            try ins.bindText(1, group_id);
+            try ins.bindText(2, trimmed_name);
+            try ins.bindText(3, icon);
+            try ins.bindInt(4, self.nextGroupSortOrder());
+            try ins.execStep();
+        }
+
+        {
+            var del = try self.db.prepare("DELETE FROM group_dictionaries WHERE group_id = ?1;");
+            defer del.deinit();
+            try del.bindText(1, group_id);
+            try del.execStep();
+        }
+
+        {
+            var ins_dict = try self.db.prepare(
+                "INSERT OR IGNORE INTO group_dictionaries (group_id, dict_id, sort_order) VALUES (?1, ?2, ?3);",
+            );
+            defer ins_dict.deinit();
+            var order_idx: i32 = 0;
+            for (dict_ids) |did| {
+                if (!self.hasDictId(did)) continue;
+                ins_dict.reset();
+                try ins_dict.bindText(1, group_id);
+                try ins_dict.bindText(2, did);
+                try ins_dict.bindInt(3, order_idx);
+                try ins_dict.execStep();
+                if (self.db.changes() > 0) {
+                    order_idx += 1;
+                }
+            }
+        }
+
+        try self.db.exec("COMMIT;");
+        try self.reloadGroups();
+
+        for (self.groups.items) |*g| {
+            if (std.mem.eql(u8, g.id, group_id)) {
+                return try formatGroupRecordJson(self.allocator, g);
+            }
+        }
+        return error.GroupNotFound;
+    }
+
+    pub fn deleteGroup(self: *Library, group_id: []const u8) !void {
+        var stmt = try self.db.prepare("DELETE FROM groups WHERE id = ?1;");
+        defer stmt.deinit();
+        try stmt.bindText(1, group_id);
+        try stmt.execStep();
+        try self.reloadGroups();
+    }
+
+    pub fn setGroupOrder(self: *Library, ids: []const []const u8) !void {
+        try self.db.exec("BEGIN TRANSACTION;");
+        errdefer self.db.exec("ROLLBACK;") catch {};
+
+        var stmt = try self.db.prepare("UPDATE groups SET sort_order = ?1 WHERE id = ?2;");
+        defer stmt.deinit();
+        for (ids, 0..) |id, idx| {
+            stmt.reset();
+            try stmt.bindInt(1, @intCast(idx));
+            try stmt.bindText(2, id);
+            try stmt.execStep();
+        }
+        try self.db.exec("COMMIT;");
+        try self.reloadGroups();
+    }
+
     const MergedHit = struct {
         word: []u8,
         norm_key: []u8,
@@ -785,8 +1047,12 @@ pub const Library = struct {
 
         if (norm_q.len == 0) return try self.allocator.dupe(u8, "[]");
 
+        const scope = parseFilter(dict_id_filter);
+        const targets = try self.collectTargetDicts(scope);
+        defer self.allocator.free(targets);
+
         if (text.isWildcardQuery(norm_q)) {
-            return try self.searchWildcardJson(norm_q, dict_id_filter, eff_limit);
+            return try self.searchWildcardJson(norm_q, scope, targets, eff_limit);
         }
 
         var merged: std.ArrayList(MergedHit) = .empty;
@@ -796,8 +1062,8 @@ pub const Library = struct {
         }
 
         // 1. Fast indexed exact + prefix search
-        for (self.dicts.items) |*d| {
-            if (!matchesFilter(d, dict_id_filter)) continue;
+        for (targets) |t| {
+            const d = t.dict;
             const reader = &(d.reader orelse continue);
 
             const hits = try reader.searchPrefix(norm_q, eff_limit);
@@ -818,7 +1084,7 @@ pub const Library = struct {
                     .norm_key = h.norm_key,
                     .dict_id = d.record.id,
                     .dict_title = d.record.short_title,
-                    .dict_order = d.record.sort_order,
+                    .dict_order = t.effective_order,
                     .article_id = h.article_id,
                     .snippet = h.snippet,
                     .exact = h.exact,
@@ -837,8 +1103,8 @@ pub const Library = struct {
         }
 
         for (candidate_lemmas) |lem| {
-            for (self.dicts.items) |*d| {
-                if (!matchesFilter(d, dict_id_filter)) continue;
+            for (targets) |t| {
+                const d = t.dict;
                 const reader = &(d.reader orelse continue);
 
                 const lem_hits = try reader.lookupExact(lem);
@@ -878,7 +1144,7 @@ pub const Library = struct {
                         .norm_key = hit.norm_key,
                         .dict_id = d.record.id,
                         .dict_title = d.record.short_title,
-                        .dict_order = d.record.sort_order,
+                        .dict_order = t.effective_order,
                         .article_id = hit.article_id,
                         .snippet = hit.snippet,
                         .exact = false,
@@ -894,8 +1160,8 @@ pub const Library = struct {
         // 3. Fallback to FTS5 substring / fuzzy search when still fewer than `eff_limit` hits
         if (merged.items.len < eff_limit) {
             const fallback_limit: u32 = @intCast(eff_limit - merged.items.len);
-            for (self.dicts.items) |*d| {
-                if (!matchesFilter(d, dict_id_filter)) continue;
+            for (targets) |t| {
+                const d = t.dict;
                 const reader = &(d.reader orelse continue);
 
                 const fb_hits = try reader.searchFallback(norm_q, fallback_limit);
@@ -932,7 +1198,7 @@ pub const Library = struct {
                         .norm_key = hit.norm_key,
                         .dict_id = d.record.id,
                         .dict_title = d.record.short_title,
-                        .dict_order = d.record.sort_order,
+                        .dict_order = t.effective_order,
                         .article_id = hit.article_id,
                         .snippet = hit.snippet,
                         .exact = hit.exact,
@@ -987,7 +1253,8 @@ pub const Library = struct {
     fn searchWildcardJson(
         self: *Library,
         norm_q: []const u8,
-        dict_id_filter: ?[]const u8,
+        scope: FilterScope,
+        targets: []const TargetDict,
         eff_limit: u32,
     ) ![]u8 {
         var merged: std.ArrayList(MergedHit) = .empty;
@@ -996,8 +1263,8 @@ pub const Library = struct {
             merged.deinit(self.allocator);
         }
 
-        for (self.dicts.items) |*d| {
-            if (!matchesFilter(d, dict_id_filter)) continue;
+        for (targets) |t| {
+            const d = t.dict;
             const reader = &(d.reader orelse continue);
 
             const hits = try reader.searchWildcard(norm_q, eff_limit);
@@ -1019,7 +1286,7 @@ pub const Library = struct {
                     .cp_len = text.utf8CodepointCount(h.norm_key),
                     .dict_id = d.record.id,
                     .dict_title = d.record.short_title,
-                    .dict_order = d.record.sort_order,
+                    .dict_order = t.effective_order,
                     .article_id = h.article_id,
                     .snippet = h.snippet,
                     .exact = h.exact,
@@ -1044,19 +1311,21 @@ pub const Library = struct {
         errdefer out.deinit();
         const w = &out.writer;
 
-        // Deduplicate: by norm_key in All mode, by (article_id, norm_key) in single-dict mode
+        // Deduplicate: by norm_key in multi-dict modes (All or Group), by (article_id, norm_key) in single-dict mode
         var seen_norm = std.StringHashMap(void).init(self.allocator);
         defer seen_norm.deinit();
 
         var selected_indices: std.ArrayList(usize) = .empty;
         defer selected_indices.deinit(self.allocator);
 
+        const is_single_dict = scope == .single_dict;
+
         try w.writeByte('[');
         var emitted: usize = 0;
         for (merged.items, 0..) |m, idx| {
             if (emitted >= eff_limit) break;
 
-            if (dict_id_filter == null) {
+            if (!is_single_dict) {
                 const gop = try seen_norm.getOrPut(m.norm_key);
                 if (gop.found_existing) continue;
             } else {
@@ -1107,11 +1376,15 @@ pub const Library = struct {
             merged.deinit(self.allocator);
         }
 
+        const scope = parseFilter(dict_id_filter);
+        const targets = try self.collectTargetDicts(scope);
+        defer self.allocator.free(targets);
+
         const budget_ms: i64 = 250;
         const start_ms = fs_util.monotonicMillis();
 
-        for (self.dicts.items) |*d| {
-            if (!matchesFilter(d, dict_id_filter)) continue;
+        for (targets) |t| {
+            const d = t.dict;
             const reader = &(d.reader orelse continue);
             if (!reader.has_body_fts) continue;
 
@@ -1137,7 +1410,7 @@ pub const Library = struct {
                     .norm_key = h.norm_key,
                     .dict_id = d.record.id,
                     .dict_title = d.record.short_title,
-                    .dict_order = d.record.sort_order,
+                    .dict_order = t.effective_order,
                     .article_id = h.article_id,
                     .snippet = h.snippet,
                     .snippet_html = h.snippet_html,
@@ -1198,21 +1471,26 @@ pub const Library = struct {
         var targets: std.ArrayList(usize) = .empty;
         defer targets.deinit(self.allocator);
 
+        const scope = parseFilter(dict_id_filter_or_null(dict_id_opt));
+        const scoped_targets = try self.collectTargetDicts(scope);
+        defer self.allocator.free(scoped_targets);
+
         var found_explicit = false;
         var grand_total: u64 = 0;
 
-        for (self.dicts.items, 0..) |*d, idx| {
-            if (!matchesFilter(d, dict_id_filter_or_null(dict_id_opt))) continue;
+        for (scoped_targets) |t| {
+            const d = t.dict;
             found_explicit = true;
             const already_indexed = if (d.reader) |r| r.has_body_fts else d.record.has_body_fts;
             if (already_indexed) continue;
+            const idx: usize = (@intFromPtr(d) - @intFromPtr(self.dicts.items.ptr)) / @sizeOf(OpenDict);
             try targets.append(self.allocator, idx);
             if (d.record.entry_count > 0) {
                 grand_total += @intCast(d.record.entry_count);
             }
         }
 
-        if (dict_id_opt != null and !found_explicit) {
+        if (scope == .single_dict and !found_explicit) {
             return error.DictNotFound;
         }
         if (targets.items.len == 0) return;
@@ -1351,8 +1629,12 @@ pub const Library = struct {
         }
 
         if (norm_q.len > 0) {
-            for (self.dicts.items) |*d| {
-                if (!matchesFilter(d, dict_id_filter)) continue;
+            const scope = parseFilter(dict_id_filter);
+            const targets = try self.collectTargetDicts(scope);
+            defer self.allocator.free(targets);
+
+            for (targets) |t| {
+                const d = t.dict;
                 const reader = &(d.reader orelse continue);
 
                 const hits = try reader.lookupExact(norm_q);
@@ -1398,8 +1680,8 @@ pub const Library = struct {
                     var display_lemma: ?[]u8 = null;
                     defer if (display_lemma) |dl| self.allocator.free(dl);
 
-                    for (self.dicts.items) |*d| {
-                        if (!matchesFilter(d, dict_id_filter)) continue;
+                    for (targets) |t| {
+                        const d = t.dict;
                         const reader = &(d.reader orelse continue);
 
                         const hits = try reader.lookupExact(lem);
@@ -1464,8 +1746,8 @@ pub const Library = struct {
                 // Exact match succeeded; check if valid alternate lemmas exist (e.g. "saw" -> "see")
                 for (candidates) |lem| {
                     var found_word: ?[]u8 = null;
-                    for (self.dicts.items) |*d| {
-                        if (!matchesFilter(d, dict_id_filter)) continue;
+                    for (targets) |t| {
+                        const d = t.dict;
                         const reader = &(d.reader orelse continue);
                         const hits = try reader.lookupExact(lem);
                         defer {
@@ -1778,13 +2060,83 @@ pub const Library = struct {
         return try out.toOwnedSlice();
     }
 
-    fn matchesFilter(d: *const OpenDict, filter: ?[]const u8) bool {
-        if (filter) |f| {
-            if (f.len > 0) return std.mem.eql(u8, d.record.id, f);
+    fn parseFilter(filter: ?[]const u8) FilterScope {
+        const f = filter orelse return .all_enabled;
+        if (f.len == 0) return .all_enabled;
+        if (std.mem.startsWith(u8, f, "group:")) {
+            return .{ .group = f["group:".len..] };
         }
-        return d.record.enabled;
+        return .{ .single_dict = f };
+    }
+
+    fn collectTargetDicts(self: *Library, scope: FilterScope) ![]TargetDict {
+        var targets: std.ArrayList(TargetDict) = .empty;
+        errdefer targets.deinit(self.allocator);
+
+        switch (scope) {
+            .all_enabled => {
+                for (self.dicts.items) |*d| {
+                    if (!d.record.enabled) continue;
+                    try targets.append(self.allocator, .{
+                        .dict = d,
+                        .effective_order = d.record.sort_order,
+                    });
+                }
+            },
+            .single_dict => |dict_id| {
+                for (self.dicts.items) |*d| {
+                    if (std.mem.eql(u8, d.record.id, dict_id)) {
+                        try targets.append(self.allocator, .{
+                            .dict = d,
+                            .effective_order = 0,
+                        });
+                        break;
+                    }
+                }
+            },
+            .group => |group_id| {
+                for (self.groups.items) |g| {
+                    if (!std.mem.eql(u8, g.id, group_id)) continue;
+                    for (g.dict_ids, 0..) |did, idx| {
+                        for (self.dicts.items) |*d| {
+                            if (std.mem.eql(u8, d.record.id, did)) {
+                                try targets.append(self.allocator, .{
+                                    .dict = d,
+                                    .effective_order = @intCast(idx),
+                                });
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
+            },
+        }
+        return try targets.toOwnedSlice(self.allocator);
     }
 };
+
+fn formatGroupRecordJson(allocator: Allocator, rec: *const GroupRecord) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try writeGroupRecordJson(&out.writer, rec);
+    return try out.toOwnedSlice();
+}
+
+fn writeGroupRecordJson(w: *std.Io.Writer, rec: *const GroupRecord) !void {
+    try w.writeAll("{\"id\":");
+    try text.writeJsonString(w, rec.id);
+    try w.writeAll(",\"name\":");
+    try text.writeJsonString(w, rec.name);
+    try w.writeAll(",\"icon\":");
+    try text.writeJsonString(w, rec.icon);
+    try w.print(",\"sort_order\":{d},\"dict_ids\":[", .{rec.sort_order});
+    for (rec.dict_ids, 0..) |did, i| {
+        if (i > 0) try w.writeByte(',');
+        try text.writeJsonString(w, did);
+    }
+    try w.writeAll("]}");
+}
 
 fn formatDictRecordJson(allocator: Allocator, rec: *const DictRecord) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
@@ -2433,4 +2785,203 @@ test "Library buildFullTextIndex, searchFullTextJson, multi-dict BM25 merge, and
     defer parsed_drop.deinit();
     try std.testing.expectEqual(@as(usize, 1), parsed_drop.value.len);
     try std.testing.expectEqualStrings("satellite", parsed_drop.value[0].word);
+}
+
+test "Library dictionary groups CRUD, ordering, disabled dict inclusion, wildcard dedup, and cascade delete" {
+    const gpa = std.testing.allocator;
+    const base_dir = "/tmp/thedict_lib_groups_test";
+    const d1_path = base_dir ++ "/d1.thedict";
+    const d2_path = base_dir ++ "/d2.thedict";
+    const d3_path = base_dir ++ "/d3.thedict";
+    defer {
+        fs_util.removeFile(gpa, d1_path);
+        fs_util.removeFile(gpa, d2_path);
+        fs_util.removeFile(gpa, d3_path);
+        fs_util.removeFile(gpa, base_dir ++ "/library.db");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-wal");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-shm");
+        fs_util.removeDir(gpa, base_dir ++ "/dicts");
+        fs_util.removeDir(gpa, base_dir);
+    }
+
+    try fs_util.mkdirAll(gpa, base_dir);
+
+    // Dict 1 (global sort_order 0)
+    {
+        var w = try dict_db.Writer.create(gpa, d1_path);
+        defer w.deinit();
+        const a1 = try w.addArticle("<p>Common fruit (d1).</p>", "apple");
+        try w.addHeadword("apple", a1, .primary);
+        const a2 = try w.addArticle("<p>Feline (d1).</p>", "cat");
+        try w.addHeadword("cat", a2, .primary);
+        try w.finish("d1", "Dict One", "D1", "", "native");
+    }
+
+    // Dict 2 (global sort_order 1)
+    {
+        var w = try dict_db.Writer.create(gpa, d2_path);
+        defer w.deinit();
+        const a1 = try w.addArticle("<p>Common fruit (d2).</p>", "apple");
+        try w.addHeadword("apple", a1, .primary);
+        try w.finish("d2", "Dict Two", "D2", "", "native");
+    }
+
+    // Dict 3 (global sort_order 2, will be disabled globally)
+    {
+        var w = try dict_db.Writer.create(gpa, d3_path);
+        defer w.deinit();
+        const a1 = try w.addArticle("<p>Tech company (d3).</p>", "apple");
+        try w.addHeadword("apple", a1, .primary);
+        const a2 = try w.addArticle("<p>Unix command (d3).</p>", "cat");
+        try w.addHeadword("cat", a2, .primary);
+        try w.finish("d3", "Dict Three", "D3", "", "native");
+    }
+
+    const GroupJson = struct {
+        id: []const u8,
+        name: []const u8,
+        icon: []const u8,
+        sort_order: i32,
+        dict_ids: [][]const u8,
+    };
+    const Hit = struct {
+        word: []const u8,
+        dict_id: []const u8,
+    };
+    const SectionMeta = struct {
+        dict_id: []const u8,
+    };
+    const LookupResp = struct {
+        found: bool,
+        sections: []SectionMeta,
+    };
+
+    {
+        const lib = try Library.open(gpa, base_dir);
+        defer lib.close();
+
+        const j1 = try lib.attachDictJson(d1_path);
+        gpa.free(j1);
+        const j2 = try lib.attachDictJson(d2_path);
+        gpa.free(j2);
+        const j3 = try lib.attachDictJson(d3_path);
+        gpa.free(j3);
+
+        // Disable d3 globally
+        try lib.setDictionaryEnabled("d3", false);
+
+        // "All" search excludes d3
+        const all_json = try lib.searchJson("apple", null, 10);
+        defer gpa.free(all_json);
+        const all_parsed = try std.json.parseFromSlice([]Hit, gpa, all_json, .{ .ignore_unknown_fields = true });
+        defer all_parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 2), all_parsed.value.len);
+        try std.testing.expectEqualStrings("d1", all_parsed.value[0].dict_id);
+        try std.testing.expectEqualStrings("d2", all_parsed.value[1].dict_id);
+
+        // Create group "Tech" with [d3, d1] (includes disabled d3, custom order d3 before d1)
+        const saved_json = try lib.saveGroupJson(null, "Tech", "cpu", &.{ "d3", "d1" });
+        defer gpa.free(saved_json);
+        const saved = try std.json.parseFromSlice(GroupJson, gpa, saved_json, .{ .ignore_unknown_fields = true });
+        defer saved.deinit();
+        try std.testing.expectEqualStrings("tech", saved.value.id);
+        try std.testing.expectEqualStrings("Tech", saved.value.name);
+        try std.testing.expectEqualStrings("cpu", saved.value.icon);
+        try std.testing.expectEqual(@as(usize, 2), saved.value.dict_ids.len);
+        try std.testing.expectEqualStrings("d3", saved.value.dict_ids[0]);
+        try std.testing.expectEqualStrings("d1", saved.value.dict_ids[1]);
+
+        // Group search includes disabled d3, respects group order (d3 before d1), excludes d2
+        const grp_search = try lib.searchJson("apple", "group:tech", 10);
+        defer gpa.free(grp_search);
+        const grp_hits = try std.json.parseFromSlice([]Hit, gpa, grp_search, .{ .ignore_unknown_fields = true });
+        defer grp_hits.deinit();
+        try std.testing.expectEqual(@as(usize, 2), grp_hits.value.len);
+        try std.testing.expectEqualStrings("d3", grp_hits.value[0].dict_id);
+        try std.testing.expectEqualStrings("d1", grp_hits.value[1].dict_id);
+
+        // Group lookup HTML returns sections in group order (d3 then d1)
+        const grp_lookup = try lib.lookupHtmlJson("apple", "group:tech", .light, 1.0);
+        defer gpa.free(grp_lookup);
+        const grp_l_parsed = try std.json.parseFromSlice(LookupResp, gpa, grp_lookup, .{ .ignore_unknown_fields = true });
+        defer grp_l_parsed.deinit();
+        try std.testing.expect(grp_l_parsed.value.found);
+        try std.testing.expectEqual(@as(usize, 2), grp_l_parsed.value.sections.len);
+        try std.testing.expectEqualStrings("d3", grp_l_parsed.value.sections[0].dict_id);
+        try std.testing.expectEqualStrings("d1", grp_l_parsed.value.sections[1].dict_id);
+
+        // Wildcard search in group deduplicates "cat" by norm_key, keeping d3 (first in group)
+        const wild_json = try lib.searchJson("*at", "group:tech", 10);
+        defer gpa.free(wild_json);
+        const wild_hits = try std.json.parseFromSlice([]Hit, gpa, wild_json, .{ .ignore_unknown_fields = true });
+        defer wild_hits.deinit();
+        try std.testing.expectEqual(@as(usize, 1), wild_hits.value.len);
+        try std.testing.expectEqualStrings("cat", wild_hits.value[0].word);
+        try std.testing.expectEqualStrings("d3", wild_hits.value[0].dict_id);
+
+        // Unknown group yields empty results
+        const empty_s = try lib.searchJson("apple", "group:unknown", 10);
+        defer gpa.free(empty_s);
+        try std.testing.expectEqualStrings("[]", empty_s);
+        const empty_l = try lib.lookupHtmlJson("apple", "group:unknown", .light, 1.0);
+        defer gpa.free(empty_l);
+        const empty_l_parsed = try std.json.parseFromSlice(LookupResp, gpa, empty_l, .{ .ignore_unknown_fields = true });
+        defer empty_l_parsed.deinit();
+        try std.testing.expect(!empty_l_parsed.value.found);
+
+        // Duplicate name gets unique slug "tech-2" and reordering works
+        const saved2_json = try lib.saveGroupJson(null, "Tech", "folder", &.{"d2"});
+        defer gpa.free(saved2_json);
+        const saved2 = try std.json.parseFromSlice(GroupJson, gpa, saved2_json, .{ .ignore_unknown_fields = true });
+        defer saved2.deinit();
+        try std.testing.expectEqualStrings("tech-2", saved2.value.id);
+
+        try lib.setGroupOrder(&.{ "tech-2", "tech" });
+        const list_json = try lib.listGroupsJson();
+        defer gpa.free(list_json);
+        const listed = try std.json.parseFromSlice([]GroupJson, gpa, list_json, .{ .ignore_unknown_fields = true });
+        defer listed.deinit();
+        try std.testing.expectEqual(@as(usize, 2), listed.value.len);
+        try std.testing.expectEqualStrings("tech-2", listed.value[0].id);
+        try std.testing.expectEqualStrings("tech", listed.value[1].id);
+
+        // Removing d3 cascades out of group_dictionaries
+        try lib.removeDictionary("d3", false);
+        const after_rm_json = try lib.listGroupsJson();
+        defer gpa.free(after_rm_json);
+        const after_rm = try std.json.parseFromSlice([]GroupJson, gpa, after_rm_json, .{ .ignore_unknown_fields = true });
+        defer after_rm.deinit();
+        try std.testing.expectEqual(@as(usize, 1), after_rm.value[1].dict_ids.len);
+        try std.testing.expectEqualStrings("d1", after_rm.value[1].dict_ids[0]);
+
+        // Update existing group name & dicts
+        const upd_json = try lib.saveGroupJson("tech", "Engineering", "wrench", &.{ "d1", "d2" });
+        defer gpa.free(upd_json);
+        const upd = try std.json.parseFromSlice(GroupJson, gpa, upd_json, .{ .ignore_unknown_fields = true });
+        defer upd.deinit();
+        try std.testing.expectEqualStrings("tech", upd.value.id);
+        try std.testing.expectEqualStrings("Engineering", upd.value.name);
+        try std.testing.expectEqual(@as(usize, 2), upd.value.dict_ids.len);
+    }
+
+    // Reopen library to verify persistence & deleteGroup
+    {
+        const lib = try Library.open(gpa, base_dir);
+        defer lib.close();
+
+        const list_json = try lib.listGroupsJson();
+        defer gpa.free(list_json);
+        const listed = try std.json.parseFromSlice([]GroupJson, gpa, list_json, .{ .ignore_unknown_fields = true });
+        defer listed.deinit();
+        try std.testing.expectEqual(@as(usize, 2), listed.value.len);
+        try std.testing.expectEqualStrings("Engineering", listed.value[1].name);
+
+        try lib.deleteGroup("tech");
+        const after_del = try lib.listGroupsJson();
+        defer gpa.free(after_del);
+        const listed_after = try std.json.parseFromSlice([]GroupJson, gpa, after_del, .{ .ignore_unknown_fields = true });
+        defer listed_after.deinit();
+        try std.testing.expectEqual(@as(usize, 1), listed_after.value.len);
+        try std.testing.expectEqualStrings("tech-2", listed_after.value[0].id);
+    }
 }

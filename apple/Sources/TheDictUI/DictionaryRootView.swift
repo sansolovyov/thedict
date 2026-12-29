@@ -168,7 +168,7 @@ public struct DictionaryRootView: View {
                     .accessibilityIdentifier("clear-search-button")
                 }
 
-                if enabledDictionaries.count >= 2 {
+                if enabledDictionaries.count >= 2 || !store.groups.isEmpty || !store.selectedScope.isAll {
                     dictionaryFilterMenu
                 }
             }
@@ -239,32 +239,62 @@ public struct DictionaryRootView: View {
     private var dictionaryFilterMenu: some View {
         Menu {
             Button {
-                Task { await store.selectDictionaryFilter(nil) }
+                Task { await store.selectScope(.all) }
             } label: {
-                if store.selectedDictId == nil {
+                if store.selectedScope.isAll {
                     Label("All Dictionaries", systemImage: "checkmark")
                 } else {
                     Text("All Dictionaries")
                 }
             }
 
-            ForEach(enabledDictionaries) { dict in
-                Button {
-                    Task { await store.selectDictionaryFilter(dict.id) }
-                } label: {
-                    if store.selectedDictId == dict.id {
-                        Label(dict.title, systemImage: "checkmark")
-                    } else {
-                        Text(dict.title)
+            if !store.groups.isEmpty {
+                Section("Groups") {
+                    ForEach(store.groups) { group in
+                        Button {
+                            Task { await store.selectScope(.group(group.id)) }
+                        } label: {
+                            if store.selectedScope == .group(group.id) {
+                                Label(group.name, systemImage: "checkmark")
+                            } else {
+                                Label(group.name, systemImage: group.resolvedIcon)
+                            }
+                        }
+                    }
+                }
+
+                Section("Dictionaries") {
+                    ForEach(enabledDictionaries) { dict in
+                        Button {
+                            Task { await store.selectScope(.dictionary(dict.id)) }
+                        } label: {
+                            if store.selectedScope == .dictionary(dict.id) {
+                                Label(dict.title, systemImage: "checkmark")
+                            } else {
+                                Text(dict.title)
+                            }
+                        }
+                    }
+                }
+            } else {
+                ForEach(enabledDictionaries) { dict in
+                    Button {
+                        Task { await store.selectScope(.dictionary(dict.id)) }
+                    } label: {
+                        if store.selectedScope == .dictionary(dict.id) {
+                            Label(dict.title, systemImage: "checkmark")
+                        } else {
+                            Text(dict.title)
+                        }
                     }
                 }
             }
         } label: {
-            Image(systemName: store.selectedDictId == nil
+            Image(systemName: store.selectedScope.isAll
                   ? "line.3.horizontal.decrease.circle"
                   : "line.3.horizontal.decrease.circle.fill")
                 .font(.system(size: 16))
-                .foregroundStyle(store.selectedDictId == nil ? Color.secondary : Color.accentColor)
+                .foregroundStyle(store.selectedScope.isAll ? Color.secondary : Color.accentColor)
                 .frame(width: 24, height: 24)
                 .contentShape(Rectangle())
         }
@@ -273,19 +303,31 @@ public struct DictionaryRootView: View {
         .accessibilityIdentifier("dictionary-filter-menu")
     }
 
+    private var activeFilterChipContent: (icon: String, title: String)? {
+        switch store.selectedScope {
+        case .all:
+            return nil
+        case .group(let groupId):
+            guard let group = store.groups.first(where: { $0.id == groupId }) else { return nil }
+            return (group.resolvedIcon, group.name)
+        case .dictionary(let dictId):
+            guard let dict = store.dictionaries.first(where: { $0.id == dictId }) else { return nil }
+            return ("line.3.horizontal.decrease", dict.shortTitle)
+        }
+    }
+
     @ViewBuilder
     private var activeDictionaryFilterBar: some View {
-        if let selectedId = store.selectedDictId,
-           let selectedDict = store.dictionaries.first(where: { $0.id == selectedId }) {
+        if let chip = activeFilterChipContent {
             HStack(spacing: 6) {
                 HStack(spacing: 6) {
-                    Image(systemName: "line.3.horizontal.decrease")
+                    Image(systemName: chip.icon)
                         .font(.system(size: 11, weight: .semibold))
-                    Text(selectedDict.shortTitle)
+                    Text(chip.title)
                         .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
                     Button {
-                        Task { await store.selectDictionaryFilter(nil) }
+                        Task { await store.selectScope(.all) }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 14))
@@ -520,7 +562,7 @@ public struct DictionaryRootView: View {
                                             .lineLimit(1)
                                     }
                                     Spacer(minLength: 4)
-                                    if store.selectedDictId == nil {
+                                    if !store.selectedScope.isSingleDictionary {
                                         Text(hit.dictTitle)
                                             .font(.system(size: 11, weight: .medium))
                                             .foregroundStyle(.secondary)
@@ -752,6 +794,19 @@ private struct DictionariesManagerView: View {
     let onRequestImportFile: () -> Void
     let onRequestImportFolder: () -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var editingGroup: GroupEditorTarget?
+
+    private enum GroupEditorTarget: Identifiable {
+        case create
+        case edit(DictionaryGroup)
+
+        var id: String {
+            switch self {
+            case .create: return "new-group"
+            case .edit(let group): return group.id
+            }
+        }
+    }
 
     var body: some View {
         NavigationStack {
@@ -764,62 +819,49 @@ private struct DictionariesManagerView: View {
                     )
                 } else {
                     List {
-                        ForEach(store.dictionaries) { dict in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Toggle(isOn: Binding(
-                                    get: { dict.enabled },
-                                    set: { val in Task { await store.setDictionaryEnabled(dict, enabled: val) } }
-                                )) {
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(dict.title).font(.headline)
-                                        HStack(spacing: 6) {
-                                            Text("\(dict.entryCount) entries")
-                                                .font(.caption)
-                                                .foregroundStyle(.secondary)
-                                            Text(dict.sourceFormatLabel)
-                                                .font(.caption2.weight(.medium))
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2)
-                                                .background(.secondary.opacity(0.14), in: Capsule())
-                                                .foregroundStyle(.secondary)
-                                            if dict.hasBodyFts {
-                                                Text("Full-text")
-                                                    .font(.caption2.weight(.medium))
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                                    .foregroundStyle(Color.accentColor)
+                        if !store.groups.isEmpty {
+                            Section("Groups") {
+                                ForEach(store.groups) { group in
+                                    Button {
+                                        editingGroup = .edit(group)
+                                    } label: {
+                                        HStack(spacing: 10) {
+                                            Image(systemName: group.resolvedIcon)
+                                                .font(.system(size: 16))
+                                                .foregroundStyle(Color.accentColor)
+                                                .frame(width: 24)
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(group.name)
+                                                    .font(.headline)
+                                                    .foregroundStyle(.primary)
+                                                Text(groupCountLabel(group.dictIds.count))
+                                                    .font(.caption)
+                                                    .foregroundStyle(.secondary)
                                             }
+                                            Spacer()
+                                            Image(systemName: "chevron.right")
+                                                .font(.caption.weight(.semibold))
+                                                .foregroundStyle(.tertiary)
+                                        }
+                                        .contentShape(Rectangle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .swipeActions {
+                                        Button("Delete", role: .destructive) {
+                                            Task { await store.deleteGroup(group) }
                                         }
                                     }
                                 }
+                                .onMove { from, to in
+                                    Task { await store.moveGroups(from: from, to: to) }
+                                }
+                            }
 
-                                Picker("Styling", selection: Binding(
-                                    get: { TheDictCssMode(rawValue: dict.cssMode) ?? .dictWithTheme },
-                                    set: { mode in Task { await store.setDictionaryCssMode(dict, mode: mode) } }
-                                )) {
-                                    ForEach(TheDictCssMode.allCases, id: \.self) { m in
-                                        Text(shortCssModeLabel(m)).tag(m)
-                                    }
-                                }
-                                .pickerStyle(.menu)
-                                .font(.caption)
+                            Section("Dictionaries") {
+                                dictionaryRows
                             }
-                            .padding(.vertical, 4)
-                            .swipeActions {
-                                Button("Delete", role: .destructive) {
-                                    Task { await store.removeDictionary(dict) }
-                                }
-                                if dict.hasBodyFts {
-                                    Button("Clear Index") {
-                                        Task { await store.dropFullTextIndex(dict) }
-                                    }
-                                    .tint(.orange)
-                                }
-                            }
-                        }
-                        .onMove { from, to in
-                            Task { await store.moveDictionaries(from: from, to: to) }
+                        } else {
+                            dictionaryRows
                         }
                     }
                 }
@@ -841,12 +883,94 @@ private struct DictionariesManagerView: View {
                         } label: {
                             Label("Import Folder…", systemImage: "folder.badge.plus")
                         }
+                        if !store.dictionaries.isEmpty {
+                            Divider()
+                            Button {
+                                editingGroup = .create
+                            } label: {
+                                Label("New Group…", systemImage: "rectangle.stack.badge.plus")
+                            }
+                        }
                     } label: {
-                        Label("Import", systemImage: "plus")
+                        Label("Add", systemImage: "plus")
                     }
                 }
             }
+            .sheet(item: $editingGroup) { target in
+                GroupEditorSheet(
+                    store: store,
+                    existingGroup: {
+                        if case .edit(let g) = target { return g }
+                        return nil
+                    }()
+                )
+            }
         }
+    }
+
+    @ViewBuilder
+    private var dictionaryRows: some View {
+        ForEach(store.dictionaries) { dict in
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle(isOn: Binding(
+                    get: { dict.enabled },
+                    set: { val in Task { await store.setDictionaryEnabled(dict, enabled: val) } }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(dict.title).font(.headline)
+                        HStack(spacing: 6) {
+                            Text("\(dict.entryCount) entries")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Text(dict.sourceFormatLabel)
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.secondary.opacity(0.14), in: Capsule())
+                                .foregroundStyle(.secondary)
+                            if dict.hasBodyFts {
+                                Text("Full-text")
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+                }
+
+                Picker("Styling", selection: Binding(
+                    get: { TheDictCssMode(rawValue: dict.cssMode) ?? .dictWithTheme },
+                    set: { mode in Task { await store.setDictionaryCssMode(dict, mode: mode) } }
+                )) {
+                    ForEach(TheDictCssMode.allCases, id: \.self) { m in
+                        Text(shortCssModeLabel(m)).tag(m)
+                    }
+                }
+                .pickerStyle(.menu)
+                .font(.caption)
+            }
+            .padding(.vertical, 4)
+            .swipeActions {
+                Button("Delete", role: .destructive) {
+                    Task { await store.removeDictionary(dict) }
+                }
+                if dict.hasBodyFts {
+                    Button("Clear Index") {
+                        Task { await store.dropFullTextIndex(dict) }
+                    }
+                    .tint(.orange)
+                }
+            }
+        }
+        .onMove { from, to in
+            Task { await store.moveDictionaries(from: from, to: to) }
+        }
+    }
+
+    private func groupCountLabel(_ count: Int) -> String {
+        count == 1 ? "1 dictionary" : "\(count) dictionaries"
     }
 
     private func shortCssModeLabel(_ mode: TheDictCssMode) -> String {
@@ -854,6 +978,145 @@ private struct DictionariesManagerView: View {
         case .dictWithTheme: return "Dict + Theme"
         case .unified: return "Unified"
         case .dictRaw: return "Original CSS"
+        }
+    }
+}
+
+// MARK: - Group Editor Sheet
+
+private struct GroupEditorSheet: View {
+    @Bindable var store: DictionaryStore
+    let existingGroup: DictionaryGroup?
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var name: String
+    @State private var icon: String
+    @State private var selectedDictIds: [String]
+
+    private static let iconOptions = [
+        "folder",
+        "globe",
+        "book",
+        "character.book.closed",
+        "cpu",
+        "graduationcap",
+        "star",
+        "wrench",
+    ]
+
+    init(store: DictionaryStore, existingGroup: DictionaryGroup?) {
+        self.store = store
+        self.existingGroup = existingGroup
+        _name = State(initialValue: existingGroup?.name ?? "")
+        _icon = State(initialValue: existingGroup?.resolvedIcon ?? "folder")
+        _selectedDictIds = State(initialValue: existingGroup?.dictIds ?? [])
+    }
+
+    private var canSave: Bool {
+        !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Group") {
+                    TextField("Name (e.g. English, Tech)", text: $name)
+                        .accessibilityIdentifier("group-name-field")
+
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 10) {
+                            ForEach(Self.iconOptions, id: \.self) { symbol in
+                                let isSelected = icon == symbol
+                                Button {
+                                    icon = symbol
+                                } label: {
+                                    Image(systemName: symbol)
+                                        .font(.system(size: 16))
+                                        .frame(width: 34, height: 34)
+                                        .background(
+                                            isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
+                                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        )
+                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
+                Section {
+                    ForEach(store.dictionaries) { dict in
+                        let isIncluded = selectedDictIds.contains(dict.id)
+                        Button {
+                            if let idx = selectedDictIds.firstIndex(of: dict.id) {
+                                selectedDictIds.remove(at: idx)
+                            } else {
+                                selectedDictIds.append(dict.id)
+                            }
+                        } label: {
+                            HStack(spacing: 10) {
+                                Image(systemName: isIncluded ? "checkmark.circle.fill" : "circle")
+                                    .foregroundStyle(isIncluded ? Color.accentColor : Color.secondary)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(dict.title)
+                                        .foregroundStyle(.primary)
+                                    if !dict.enabled {
+                                        Text("Hidden in All")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                Spacer()
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                } header: {
+                    Text("Dictionaries")
+                } footer: {
+                    Text("Groups can include dictionaries that are turned off in All.")
+                }
+
+                if selectedDictIds.count >= 2 {
+                    Section("Order in Group") {
+                        ForEach(selectedDictIds, id: \.self) { dictId in
+                            if let dict = store.dictionaries.first(where: { $0.id == dictId }) {
+                                Text(dict.title)
+                            }
+                        }
+                        .onMove { from, to in
+                            selectedDictIds.move(fromOffsets: from, toOffset: to)
+                        }
+                    }
+                }
+            }
+            .navigationTitle(existingGroup == nil ? "New Group" : "Edit Group")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Task {
+                            _ = await store.saveGroup(
+                                id: existingGroup?.id,
+                                name: trimmed,
+                                icon: icon,
+                                dictIds: selectedDictIds
+                            )
+                            dismiss()
+                        }
+                    }
+                    .disabled(!canSave)
+                }
+            }
         }
     }
 }

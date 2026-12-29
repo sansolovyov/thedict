@@ -158,6 +158,41 @@ int32_t thedict_remove_lemma_pack(
     char** err_out
 );
 
+// --- Dictionary groups ---
+
+/// Return a JSON array of all dictionary groups ordered by `sort_order`:
+/// `[{"id":"english","name":"English","icon":"globe","sort_order":0,"dict_ids":["oxford","webster"]}]`
+char* thedict_list_groups(TheDictLibrary* lib, char** err_out);
+
+/// Create or update a dictionary group.
+/// If `group_id` is NULL or empty, a new group is created with an auto-generated slug ID.
+/// Otherwise, updates the existing group's `name`, `icon`, and ordered `dict_ids[0..dict_count]`.
+/// Returns a JSON object describing the saved group, or NULL on error.
+char* thedict_save_group(
+    TheDictLibrary* lib,
+    const char* group_id,
+    const char* name,
+    const char* icon,
+    const char* const* dict_ids,
+    size_t dict_count,
+    char** err_out
+);
+
+/// Delete a dictionary group (does not remove its dictionaries). Returns 0 on success.
+int32_t thedict_delete_group(
+    TheDictLibrary* lib,
+    const char* group_id,
+    char** err_out
+);
+
+/// Reorder dictionary groups according to `group_ids[0..count]`. Returns 0 on success.
+int32_t thedict_set_group_order(
+    TheDictLibrary* lib,
+    const char* const* group_ids,
+    size_t count,
+    char** err_out
+);
+
 // --- Search & Lookup ---
 
 /// Progress callback invoked while building a full-text body index.
@@ -169,8 +204,11 @@ typedef void (*TheDictProgressCallback)(
     void* user_data
 );
 
-/// Prefix/exact, lemma, fallback, or wildcard search across enabled dictionaries
-/// (or a single dictionary if `dict_id_filter` is non-NULL/non-empty).
+/// Prefix/exact, lemma, fallback, or wildcard search across dictionaries.
+/// `dict_id_filter`:
+///   - NULL/empty: all enabled dictionaries in global order
+///   - `"group:<group_id>"`: all dictionaries in that group (including globally disabled ones), in group order
+///   - `"<dict_id>"`: a single dictionary
 /// Queries containing `*` (0+ characters) or `?` (1 Unicode codepoint) automatically use wildcard mode.
 /// Returns JSON array:
 /// `[{"word":"...","norm_key":"...","dict_id":"...","dict_title":"...","article_id":123,"snippet":"...","exact":true,"lemma_for":"..."}]`
@@ -226,7 +264,7 @@ int32_t thedict_drop_fulltext_index(
 );
 
 /// Look up `query` and render matching articles into self-contained HTML5 for WebView display.
-/// If `dict_id_filter` is NULL/empty, searches all enabled dictionaries in order (like macOS Dictionary.app "All").
+/// `dict_id_filter` follows the same scope rules as `thedict_search` (NULL/empty, `"group:<id>"`, or `"<dict_id>"`).
 /// Returns JSON:
 /// `{"query":"...","found":true,"resolved_lemmas":[],"also_lemmas":[],"entries":[{"dict_id":"...","dict_title":"...","headword":"...","article_id":123,"snippet":"...","bookmarked":false,"lemma_for":"..."}],"sections":[...],"html":"<!doctype html>..."}`
 char* thedict_lookup_html(

@@ -378,6 +378,115 @@ export fn thedict_remove_lemma_pack(
     return 0;
 }
 
+export fn thedict_list_groups(lib: ?*TheDictLibrary, err_out: ?*?[*:0]u8) ?[*:0]u8 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const json = l.listGroupsJson() catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer c_allocator.free(json);
+    return dupCString(json);
+}
+
+export fn thedict_save_group(
+    lib: ?*TheDictLibrary,
+    group_id: ?[*:0]const u8,
+    name: ?[*:0]const u8,
+    icon: ?[*:0]const u8,
+    dict_ids: ?[*]const [*:0]const u8,
+    dict_count: usize,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const n = optSpan(name) orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const ic = optSpan(icon) orelse "";
+    var slices: [][]const u8 = &.{};
+    if (dict_count > 0) {
+        const raw_ids = dict_ids orelse {
+            setErr(err_out, error.InvalidArgument);
+            return null;
+        };
+        slices = c_allocator.alloc([]const u8, dict_count) catch |err| {
+            setErr(err_out, err);
+            return null;
+        };
+        for (0..dict_count) |i| {
+            slices[i] = std.mem.span(raw_ids[i]);
+        }
+    }
+    defer if (dict_count > 0) c_allocator.free(slices);
+
+    const json = l.saveGroupJson(optSpan(group_id), n, ic, slices) catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer c_allocator.free(json);
+    return dupCString(json);
+}
+
+export fn thedict_delete_group(
+    lib: ?*TheDictLibrary,
+    group_id: ?[*:0]const u8,
+    err_out: ?*?[*:0]u8,
+) i32 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    const id = optSpan(group_id) orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    l.deleteGroup(id) catch |err| {
+        setErr(err_out, err);
+        return -1;
+    };
+    return 0;
+}
+
+export fn thedict_set_group_order(
+    lib: ?*TheDictLibrary,
+    group_ids: ?[*]const [*:0]const u8,
+    count: usize,
+    err_out: ?*?[*:0]u8,
+) i32 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    if (count == 0) return 0;
+    const raw_ids = group_ids orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    const slices = c_allocator.alloc([]const u8, count) catch |err| {
+        setErr(err_out, err);
+        return -1;
+    };
+    defer c_allocator.free(slices);
+    for (0..count) |i| {
+        slices[i] = std.mem.span(raw_ids[i]);
+    }
+    l.setGroupOrder(slices) catch |err| {
+        setErr(err_out, err);
+        return -1;
+    };
+    return 0;
+}
+
 fn collectExtraLemmas(
     extra_lemmas: ?[*]const ?[*:0]const u8,
     extra_lemma_count: usize,
@@ -895,4 +1004,67 @@ test "C ABI morphology lemma packs and *_ex extra_lemmas" {
 
     try std.testing.expectEqual(@as(i32, 0), thedict_set_lemma_pack_enabled(lib, "uk-pack", 0, &err));
     try std.testing.expectEqual(@as(i32, 0), thedict_remove_lemma_pack(lib, "uk-pack", 1, &err));
+}
+
+test "C ABI dictionary groups CRUD and scoped search/lookup" {
+    const base_dir = "/tmp/thedict_c_abi_groups_test";
+    const dsl_path = base_dir ++ "/sample.dsl";
+    defer {
+        td.fs_util.removeFile(c_allocator, dsl_path);
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/dicts/sample.thedict");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db-wal");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db-shm");
+        td.fs_util.removeDir(c_allocator, base_dir ++ "/dicts");
+        td.fs_util.removeDir(c_allocator, base_dir);
+    }
+
+    try td.fs_util.mkdirAll(c_allocator, base_dir);
+    try td.fs_util.writeFile(
+        c_allocator,
+        dsl_path,
+        "#NAME \"C ABI Group Dict\"\n#INDEX_LANGUAGE \"English\"\n#CONTENTS_LANGUAGE \"Ukrainian\"\n\nhello\n\t[m1][trn]привіт[/trn][/m]\n",
+    );
+
+    var err: ?[*:0]u8 = null;
+    const lib = thedict_open(base_dir, &err);
+    try std.testing.expect(err == null and lib != null);
+    defer thedict_close(lib);
+
+    const imp = thedict_import_dsl(lib, dsl_path, &err);
+    try std.testing.expect(err == null and imp != null);
+    defer thedict_free_string(imp);
+
+    // Disable dict globally; group should still find it
+    try std.testing.expectEqual(@as(i32, 0), thedict_set_dictionary_enabled(lib, "sample", 0, &err));
+
+    const dict_ids = [_][*:0]const u8{"sample"};
+    const saved = thedict_save_group(lib, null, "English", "globe", &dict_ids, dict_ids.len, &err);
+    try std.testing.expect(err == null and saved != null);
+    defer thedict_free_string(saved);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(saved.?), "\"id\":\"english\"") != null);
+
+    const listed = thedict_list_groups(lib, &err);
+    try std.testing.expect(err == null and listed != null);
+    defer thedict_free_string(listed);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(listed.?), "\"name\":\"English\"") != null);
+
+    const search = thedict_search(lib, "hel", "group:english", 10, &err);
+    try std.testing.expect(err == null and search != null);
+    defer thedict_free_string(search);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(search.?), "\"word\":\"hello\"") != null);
+
+    const lookup = thedict_lookup_html(lib, "hello", "group:english", 0, 1.0, &err);
+    try std.testing.expect(err == null and lookup != null);
+    defer thedict_free_string(lookup);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(lookup.?), "\"found\":true") != null);
+
+    const order_ids = [_][*:0]const u8{"english"};
+    try std.testing.expectEqual(@as(i32, 0), thedict_set_group_order(lib, &order_ids, order_ids.len, &err));
+    try std.testing.expectEqual(@as(i32, 0), thedict_delete_group(lib, "english", &err));
+
+    const empty_list = thedict_list_groups(lib, &err);
+    try std.testing.expect(err == null and empty_list != null);
+    defer thedict_free_string(empty_list);
+    try std.testing.expectEqualStrings("[]", std.mem.span(empty_list.?));
 }
