@@ -637,6 +637,55 @@ public final class DictionaryStore {
         }
     }
 
+    // MARK: - Quick Lookup (OCR / Transient Preview)
+
+    /// Perform a transient dictionary lookup (with automatic lemma fallback) without mutating
+    /// `currentLookup` or recording search history. Used by the OCR word preview sheet.
+    public func quickLookup(word: String) async -> LookupResult? {
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        do {
+            return try await library.lookup(
+                query: trimmed,
+                scope: selectedScope,
+                theme: effectiveTheme,
+                fontScale: fontScale
+            )
+        } catch {
+            return nil
+        }
+    }
+
+    /// Return fuzzy/prefix headword suggestions for an OCR token that had no exact or lemma match.
+    public func quickSuggestions(for word: String, limit: UInt32 = 5) async -> [SearchHit] {
+        let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        do {
+            return try await library.search(query: trimmed, scope: selectedScope, limit: limit)
+        } catch {
+            return []
+        }
+    }
+
+    /// Toggle bookmark status for an entry from a transient preview (e.g. OCR sheet)
+    /// without altering `currentLookup`. Returns the updated bookmarked state.
+    @discardableResult
+    public func toggleBookmark(for entry: LookupEntryMeta) async -> Bool {
+        do {
+            let bookmarked = try await library.toggleBookmark(
+                word: entry.headword,
+                dictId: entry.dictId,
+                snippet: entry.snippet
+            )
+            await reloadBookmarks()
+            await syncCoordinator.notifyLocalChanges()
+            return bookmarked
+        } catch {
+            errorMessage = error.localizedDescription
+            return entry.bookmarked
+        }
+    }
+
     public func importFile(url: URL) async {
         isImporting = true
         defer { isImporting = false }

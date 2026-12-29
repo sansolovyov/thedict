@@ -57,6 +57,10 @@ cat <<'EOF' > "$APP_BUNDLE/Contents/Info.plist"
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>TheDict uses the camera to scan and look up words from books, signs, and documents offline.</string>
+    <key>NSPhotoLibraryUsageDescription</key>
+    <string>TheDict accesses your photo library so you can pick photos and screenshots for offline word lookup.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>CFBundleURLTypes</key>
