@@ -274,11 +274,144 @@ export fn thedict_remove_dictionary(
     return 0;
 }
 
+export fn thedict_import_lemmas_tsv(
+    lib: ?*TheDictLibrary,
+    tsv_path: ?[*:0]const u8,
+    lang: ?[*:0]const u8,
+    title: ?[*:0]const u8,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const path = optSpan(tsv_path) orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const json = l.importLemmasTsvJson(path, optSpan(lang) orelse "", optSpan(title) orelse "") catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer c_allocator.free(json);
+    return dupCString(json);
+}
+
+export fn thedict_attach_lemma_pack(
+    lib: ?*TheDictLibrary,
+    lemma_db_path: ?[*:0]const u8,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const path = optSpan(lemma_db_path) orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const json = l.attachLemmaPackJson(path) catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer c_allocator.free(json);
+    return dupCString(json);
+}
+
+export fn thedict_list_lemma_packs(lib: ?*TheDictLibrary, err_out: ?*?[*:0]u8) ?[*:0]u8 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const json = l.listLemmaPacksJson() catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer c_allocator.free(json);
+    return dupCString(json);
+}
+
+export fn thedict_set_lemma_pack_enabled(
+    lib: ?*TheDictLibrary,
+    pack_id: ?[*:0]const u8,
+    enabled: i32,
+    err_out: ?*?[*:0]u8,
+) i32 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    const id = optSpan(pack_id) orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    l.setLemmaPackEnabled(id, enabled != 0) catch |err| {
+        setErr(err_out, err);
+        return -1;
+    };
+    return 0;
+}
+
+export fn thedict_remove_lemma_pack(
+    lib: ?*TheDictLibrary,
+    pack_id: ?[*:0]const u8,
+    delete_file: i32,
+    err_out: ?*?[*:0]u8,
+) i32 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    const id = optSpan(pack_id) orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    l.removeLemmaPack(id, delete_file != 0) catch |err| {
+        setErr(err_out, err);
+        return -1;
+    };
+    return 0;
+}
+
+fn collectExtraLemmas(
+    extra_lemmas: ?[*]const ?[*:0]const u8,
+    extra_lemma_count: usize,
+) ![]const []const u8 {
+    if (extra_lemma_count == 0) return &.{};
+    const raw = extra_lemmas orelse return &.{};
+    var list: std.ArrayList([]const u8) = .empty;
+    errdefer list.deinit(c_allocator);
+    try list.ensureTotalCapacity(c_allocator, extra_lemma_count);
+    for (0..extra_lemma_count) |i| {
+        if (optSpan(raw[i])) |s| {
+            list.appendAssumeCapacity(s);
+        }
+    }
+    return try list.toOwnedSlice(c_allocator);
+}
+
 export fn thedict_search(
     lib: ?*TheDictLibrary,
     query: ?[*:0]const u8,
     dict_id_filter: ?[*:0]const u8,
     limit: u32,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
+    return thedict_search_ex(lib, query, dict_id_filter, limit, null, 0, err_out);
+}
+
+export fn thedict_search_ex(
+    lib: ?*TheDictLibrary,
+    query: ?[*:0]const u8,
+    dict_id_filter: ?[*:0]const u8,
+    limit: u32,
+    extra_lemmas: ?[*]const ?[*:0]const u8,
+    extra_lemma_count: usize,
     err_out: ?*?[*:0]u8,
 ) ?[*:0]u8 {
     if (err_out) |o| o.* = null;
@@ -287,7 +420,13 @@ export fn thedict_search(
         return null;
     };
     const q = optSpan(query) orelse "";
-    const json = l.searchJson(q, optSpan(dict_id_filter), limit) catch |err| {
+    const extras = collectExtraLemmas(extra_lemmas, extra_lemma_count) catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer if (extras.len > 0) c_allocator.free(extras);
+
+    const json = l.searchJsonWithLemmas(q, optSpan(dict_id_filter), limit, extras) catch |err| {
         setErr(err_out, err);
         return null;
     };
@@ -303,13 +442,32 @@ export fn thedict_lookup_html(
     font_scale: f32,
     err_out: ?*?[*:0]u8,
 ) ?[*:0]u8 {
+    return thedict_lookup_html_ex(lib, query, dict_id_filter, theme, font_scale, null, 0, err_out);
+}
+
+export fn thedict_lookup_html_ex(
+    lib: ?*TheDictLibrary,
+    query: ?[*:0]const u8,
+    dict_id_filter: ?[*:0]const u8,
+    theme: i32,
+    font_scale: f32,
+    extra_lemmas: ?[*]const ?[*:0]const u8,
+    extra_lemma_count: usize,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
     if (err_out) |o| o.* = null;
     const l = lib orelse {
         setErr(err_out, error.InvalidArgument);
         return null;
     };
     const q = optSpan(query) orelse "";
-    const json = l.lookupHtmlJson(q, optSpan(dict_id_filter), td.Theme.fromInt(theme), font_scale) catch |err| {
+    const extras = collectExtraLemmas(extra_lemmas, extra_lemma_count) catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer if (extras.len > 0) c_allocator.free(extras);
+
+    const json = l.lookupHtmlJsonWithLemmas(q, optSpan(dict_id_filter), td.Theme.fromInt(theme), font_scale, extras) catch |err| {
         setErr(err_out, err);
         return null;
     };
@@ -597,4 +755,66 @@ test "C ABI thedict_import_dsl" {
     defer thedict_free_string(imp);
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(imp.?), "C ABI Lingvo DSL") != null);
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(imp.?), "\"source_format\":\"dsl\"") != null);
+}
+
+test "C ABI morphology lemma packs and *_ex extra_lemmas" {
+    const base_dir = "/tmp/thedict_c_abi_morph_test";
+    const dsl_path = base_dir ++ "/morph.dsl";
+    const tsv_path = base_dir ++ "/uk.tsv";
+    defer {
+        td.fs_util.removeFile(c_allocator, dsl_path);
+        td.fs_util.removeFile(c_allocator, tsv_path);
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/dicts/morph.thedict");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/lemmas/uk-pack.lemma");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db-wal");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db-shm");
+        td.fs_util.removeDir(c_allocator, base_dir ++ "/dicts");
+        td.fs_util.removeDir(c_allocator, base_dir ++ "/lemmas");
+        td.fs_util.removeDir(c_allocator, base_dir);
+    }
+
+    try td.fs_util.mkdirAll(c_allocator, base_dir);
+    try td.fs_util.writeFile(
+        c_allocator,
+        dsl_path,
+        "#NAME \"Morph DSL\"\n\ngo\n\t[m1]to move[/m]\nпіти\n\t[m1]to go[/m]\ngehen\n\t[m1]to go[/m]\n",
+    );
+    try td.fs_util.writeFile(c_allocator, tsv_path, "пішла\tпіти\t0\n");
+
+    var err: ?[*:0]u8 = null;
+    const lib = thedict_open(base_dir, &err);
+    try std.testing.expect(err == null and lib != null);
+    defer thedict_close(lib);
+
+    const imp = thedict_import_dsl(lib, dsl_path, &err);
+    try std.testing.expect(err == null and imp != null);
+    thedict_free_string(imp);
+
+    const pack = thedict_import_lemmas_tsv(lib, tsv_path, "uk", "uk-pack", &err);
+    try std.testing.expect(err == null and pack != null);
+    defer thedict_free_string(pack);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(pack.?), "\"form_count\":1") != null);
+
+    const packs = thedict_list_lemma_packs(lib, &err);
+    try std.testing.expect(err == null and packs != null);
+    defer thedict_free_string(packs);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(packs.?), "\"id\":\"uk-pack\"") != null);
+
+    // Search via pack
+    const uk_search = thedict_search(lib, "пішла", null, 10, &err);
+    try std.testing.expect(err == null and uk_search != null);
+    defer thedict_free_string(uk_search);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(uk_search.?), "\"lemma_for\":\"пішла\"") != null);
+
+    // Lookup via extra_lemmas (simulating Apple NLTagger fallback)
+    const extras = [_]?[*:0]const u8{"gehen"};
+    const de_lookup = thedict_lookup_html_ex(lib, "gegangen", null, 0, 1.0, &extras, extras.len, &err);
+    try std.testing.expect(err == null and de_lookup != null);
+    defer thedict_free_string(de_lookup);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(de_lookup.?), "\"headword\":\"gehen\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(de_lookup.?), "\"lemma_for\":\"gegangen\"") != null);
+
+    try std.testing.expectEqual(@as(i32, 0), thedict_set_lemma_pack_enabled(lib, "uk-pack", 0, &err));
+    try std.testing.expectEqual(@as(i32, 0), thedict_remove_lemma_pack(lib, "uk-pack", 1, &err));
 }

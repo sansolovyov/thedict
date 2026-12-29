@@ -14,6 +14,9 @@ const usage =
     \\  import-stardict <file.ifo>
     \\  import-dsl      <file.dsl|file.dsl.dz>
     \\  attach          <file.thedict>
+    \\  import-lemmas   <file.tsv> [--lang <code>] [--title <name>]
+    \\  attach-lemmas   <file.lemma>
+    \\  list-lemmas
     \\  list
     \\  search          <query> [--dict <id>] [--limit <n>]
     \\  lookup          <word> [--dict <id>] [--theme light|dark|sepia] [--scale <f>] [--html-out <file.html>]
@@ -89,6 +92,31 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "attach")) {
         if (idx >= args.len) return error.MissingArgument;
         const json = try lib.attachDictJson(args[idx]);
+        defer gpa.free(json);
+        try out.print("{s}\n", .{json});
+    } else if (std.mem.eql(u8, cmd, "import-lemmas")) {
+        if (idx >= args.len) return error.MissingArgument;
+        const tsv_path = args[idx];
+        idx += 1;
+        var lang: []const u8 = "";
+        var title: []const u8 = "";
+        while (idx + 1 < args.len) : (idx += 2) {
+            if (std.mem.eql(u8, args[idx], "--lang")) {
+                lang = args[idx + 1];
+            } else if (std.mem.eql(u8, args[idx], "--title")) {
+                title = args[idx + 1];
+            }
+        }
+        const json = try lib.importLemmasTsvJson(tsv_path, lang, title);
+        defer gpa.free(json);
+        try out.print("{s}\n", .{json});
+    } else if (std.mem.eql(u8, cmd, "attach-lemmas")) {
+        if (idx >= args.len) return error.MissingArgument;
+        const json = try lib.attachLemmaPackJson(args[idx]);
+        defer gpa.free(json);
+        try out.print("{s}\n", .{json});
+    } else if (std.mem.eql(u8, cmd, "list-lemmas")) {
+        const json = try lib.listLemmaPacksJson();
         defer gpa.free(json);
         try out.print("{s}\n", .{json});
     } else if (std.mem.eql(u8, cmd, "list")) {

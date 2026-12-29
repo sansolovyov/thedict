@@ -157,7 +157,8 @@ public final class DictionaryStore {
             )
             currentLookup = res
             if res.found {
-                try? await library.addHistory(word: trimmed, dictId: selectedDictId ?? "")
+                let historyWord = res.resolvedLemmas.isEmpty ? trimmed : (res.entries.first?.headword ?? trimmed)
+                try? await library.addHistory(word: historyWord, dictId: selectedDictId ?? "")
                 history = (try? await library.listHistory(limit: 50)) ?? history
             }
         } catch {
@@ -280,9 +281,11 @@ public final class DictionaryStore {
             _ = try await library.importSlob(url: url)
         case "thedict", "db", "sqlite":
             _ = try await library.attachDictionary(url: url)
+        case "lemma":
+            _ = try await library.attachLemmaPack(url: url)
         default:
             throw TheDictError(
-                "Unsupported file format: .\(ext). Supported: .mdx, .ifo, .dsl, .dsl.dz, .slob, .thedict, or a dictionary folder."
+                "Unsupported file format: .\(ext). Supported: .mdx, .ifo, .dsl, .dsl.dz, .slob, .thedict, .lemma, or a dictionary folder."
             )
         }
     }

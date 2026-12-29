@@ -118,13 +118,53 @@ int32_t thedict_remove_dictionary(
     char** err_out
 );
 
+// --- Morphology / Lemma Packs ---
+
+/// Import a UTF-8 TSV file (`form\tlemma[\trank]`) into `data_dir/lemmas/<id>.lemma` and register it.
+/// Returns a JSON object describing the imported lemma pack, or NULL on error.
+char* thedict_import_lemmas_tsv(
+    TheDictLibrary* lib,
+    const char* tsv_path,
+    const char* lang,
+    const char* title,
+    char** err_out
+);
+
+/// Attach an existing `.lemma` SQLite morphology pack in-place.
+/// Returns a JSON object describing the lemma pack, or NULL on error.
+char* thedict_attach_lemma_pack(
+    TheDictLibrary* lib,
+    const char* lemma_db_path,
+    char** err_out
+);
+
+/// Return a JSON array of all registered lemma packs ordered by `sort_order`.
+char* thedict_list_lemma_packs(TheDictLibrary* lib, char** err_out);
+
+/// Enable (`enabled != 0`) or disable (`enabled == 0`) a lemma pack. Returns 0 on success.
+int32_t thedict_set_lemma_pack_enabled(
+    TheDictLibrary* lib,
+    const char* pack_id,
+    int32_t enabled,
+    char** err_out
+);
+
+/// Remove a lemma pack from the library. If `delete_file != 0`, removes its `.lemma` file on disk.
+/// Returns 0 on success.
+int32_t thedict_remove_lemma_pack(
+    TheDictLibrary* lib,
+    const char* pack_id,
+    int32_t delete_file,
+    char** err_out
+);
+
 // --- Search & Lookup ---
 
-/// Prefix/exact, fallback, or wildcard search across enabled dictionaries
+/// Prefix/exact, lemma, fallback, or wildcard search across enabled dictionaries
 /// (or a single dictionary if `dict_id_filter` is non-NULL/non-empty).
 /// Queries containing `*` (0+ characters) or `?` (1 Unicode codepoint) automatically use wildcard mode.
 /// Returns JSON array:
-/// `[{"word":"...","norm_key":"...","dict_id":"...","dict_title":"...","article_id":123,"snippet":"...","exact":true}]`
+/// `[{"word":"...","norm_key":"...","dict_id":"...","dict_title":"...","article_id":123,"snippet":"...","exact":true,"lemma_for":"..."}]`
 char* thedict_search(
     TheDictLibrary* lib,
     const char* query,
@@ -133,16 +173,39 @@ char* thedict_search(
     char** err_out
 );
 
+/// Extended search accepting optional platform-suggested lemmas (e.g. from Apple `NLTagger(.lemma)`).
+char* thedict_search_ex(
+    TheDictLibrary* lib,
+    const char* query,
+    const char* dict_id_filter,
+    uint32_t limit,
+    const char* const* extra_lemmas,
+    size_t extra_lemma_count,
+    char** err_out
+);
+
 /// Look up `query` and render matching articles into self-contained HTML5 for WebView display.
 /// If `dict_id_filter` is NULL/empty, searches all enabled dictionaries in order (like macOS Dictionary.app "All").
 /// Returns JSON:
-/// `{"query":"...","found":true,"entries":[{"dict_id":"...","dict_title":"...","headword":"...","article_id":123,"snippet":"...","bookmarked":false}],"html":"<!doctype html>..."}`
+/// `{"query":"...","found":true,"resolved_lemmas":[],"also_lemmas":[],"entries":[{"dict_id":"...","dict_title":"...","headword":"...","article_id":123,"snippet":"...","bookmarked":false,"lemma_for":"..."}],"sections":[...],"html":"<!doctype html>..."}`
 char* thedict_lookup_html(
     TheDictLibrary* lib,
     const char* query,
     const char* dict_id_filter,
     int32_t theme,
     float font_scale,
+    char** err_out
+);
+
+/// Extended lookup accepting optional platform-suggested lemmas (e.g. from Apple `NLTagger(.lemma)`).
+char* thedict_lookup_html_ex(
+    TheDictLibrary* lib,
+    const char* query,
+    const char* dict_id_filter,
+    int32_t theme,
+    float font_scale,
+    const char* const* extra_lemmas,
+    size_t extra_lemma_count,
     char** err_out
 );
 

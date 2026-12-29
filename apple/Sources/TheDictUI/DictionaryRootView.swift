@@ -451,6 +451,15 @@ public struct DictionaryRootView: View {
                             Text(hit.word)
                                 .font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(.primary)
+                            if let lemmaFor = hit.lemmaFor, !lemmaFor.isEmpty {
+                                Text("← \(lemmaFor)")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                    .lineLimit(1)
+                            }
                             Spacer(minLength: 4)
                             if store.selectedDictId == nil {
                                 Text(hit.dictTitle)

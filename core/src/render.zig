@@ -45,6 +45,7 @@ pub const RenderSection = struct {
     html: []const u8,
     css: []const u8,
     css_mode: CssMode,
+    lemma_for: ?[]const u8 = null,
 };
 
 /// Render one or more dictionary articles into a single self-contained HTML5 document
@@ -52,6 +53,17 @@ pub const RenderSection = struct {
 pub fn renderDocument(
     allocator: Allocator,
     sections: []const RenderSection,
+    theme: Theme,
+    font_scale: f32,
+) ![]u8 {
+    return renderDocumentWithFooter(allocator, sections, &.{}, theme, font_scale);
+}
+
+/// Render dictionary articles with an optional bottom "Also a form of" lemma footer.
+pub fn renderDocumentWithFooter(
+    allocator: Allocator,
+    sections: []const RenderSection,
+    also_lemmas: []const []const u8,
     theme: Theme,
     font_scale: f32,
 ) ![]u8 {
@@ -145,6 +157,32 @@ pub fn renderDocument(
         \\  border-radius: 999px;
         \\  background: var(--td-surface);
         \\  border: 1px solid var(--td-border);
+        \\}}
+        \\.td-lemma-badge {{
+        \\  display: inline-block;
+        \\  padding: 2px 8px;
+        \\  border-radius: 999px;
+        \\  background: var(--td-accent-soft);
+        \\  color: var(--td-accent);
+        \\  font-weight: 600;
+        \\  letter-spacing: 0.02em;
+        \\  text-transform: none;
+        \\}}
+        \\.td-also-lemmas {{
+        \\  margin-top: 24px;
+        \\  padding-top: 12px;
+        \\  border-top: 1px solid var(--td-border);
+        \\  font-family: var(--td-sans);
+        \\  font-size: 13px;
+        \\  color: var(--td-fg-muted);
+        \\}}
+        \\.td-also-lemmas a {{
+        \\  color: var(--td-accent);
+        \\  text-decoration: none;
+        \\  font-weight: 600;
+        \\}}
+        \\.td-also-lemmas a:hover {{
+        \\  text-decoration: underline;
         \\}}
         \\/* Quick Jump / Collapsible dictionary sections */
         \\summary.td-dict-header {{
@@ -522,6 +560,13 @@ pub fn renderDocument(
                 try w.writeAll("<summary class=\"td-dict-header\"><span class=\"td-dict-badge\">");
                 try text.writeHtmlEscaped(w, first.dict_title);
                 try w.writeAll("</span>");
+                if (first.lemma_for) |lf| {
+                    try w.writeAll("<span class=\"td-lemma-badge\">");
+                    try text.writeHtmlEscaped(w, first.headword);
+                    try w.writeAll(" ← ");
+                    try text.writeHtmlEscaped(w, lf);
+                    try w.writeAll("</span>");
+                }
                 if (group.len > 1) {
                     try w.print("<span class=\"td-dict-count\">{d}</span>", .{group.len});
                 }
@@ -530,6 +575,13 @@ pub fn renderDocument(
                 try w.writeAll("<div class=\"td-dict-header\"><span class=\"td-dict-badge\">");
                 try text.writeHtmlEscaped(w, first.dict_title);
                 try w.writeAll("</span>");
+                if (first.lemma_for) |lf| {
+                    try w.writeAll("<span class=\"td-lemma-badge\">");
+                    try text.writeHtmlEscaped(w, first.headword);
+                    try w.writeAll(" ← ");
+                    try text.writeHtmlEscaped(w, lf);
+                    try w.writeAll("</span>");
+                }
                 if (group.len > 1) {
                     try w.print("<span class=\"td-dict-count\">{d}</span>", .{group.len});
                 }
@@ -587,6 +639,19 @@ pub fn renderDocument(
                 try w.writeAll("\n</div>\n</section>\n");
             }
         }
+    }
+
+    if (also_lemmas.len > 0) {
+        try w.writeAll("<footer class=\"td-also-lemmas\">Also a form of: ");
+        for (also_lemmas, 0..) |lem, idx| {
+            if (idx > 0) try w.writeAll(", ");
+            try w.writeAll("<a href=\"entry://");
+            try text.writeHtmlEscaped(w, lem);
+            try w.writeAll("\">");
+            try text.writeHtmlEscaped(w, lem);
+            try w.writeAll("</a>");
+        }
+        try w.writeAll("</footer>\n");
     }
 
     try w.writeAll("</main>\n</body>\n</html>\n");

@@ -59,6 +59,8 @@ fn foldCodepoint(cp: u21) u21 {
         0x0406 => 0x0456, // І -> і
         0x0407 => 0x0457, // Ї -> ї
         0x0490 => 0x0491, // Ґ -> ґ
+        // Typographic & Ukrainian apostrophes -> ASCII apostrophe
+        0x2018, 0x2019, 0x02BC, 0x02BB => '\'',
         // Common Latin-1 & Latin-Extended-A accented letters -> base ASCII
         0x00C0...0x00C5, 0x00E0...0x00E5, 0x0100...0x0105 => 'a',
         0x00C7, 0x00E7, 0x0106...0x010D => 'c',
@@ -615,6 +617,17 @@ test "normalizeKey folds accents and Cyrillic" {
     const k3 = try normalizeKey(gpa, "Naïve   Art");
     defer gpa.free(k3);
     try std.testing.expectEqualStrings("naive art", k3);
+
+    // Ukrainian / typographic apostrophes normalize to ASCII apostrophe
+    const k4 = try normalizeKey(gpa, "М’ясо");
+    defer gpa.free(k4);
+    const k5 = try normalizeKey(gpa, "мʼясо");
+    defer gpa.free(k5);
+    const k6 = try normalizeKey(gpa, "м'ясо");
+    defer gpa.free(k6);
+    try std.testing.expectEqualStrings("м'ясо", k4);
+    try std.testing.expectEqualStrings(k4, k5);
+    try std.testing.expectEqualStrings(k4, k6);
 }
 
 test "extractSnippet prefers .def and strips tags" {

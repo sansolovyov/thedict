@@ -14,10 +14,11 @@ pub const HeadwordKind = enum(i32) {
 
 pub const MatchTier = enum(u8) {
     exact = 0,
-    prefix = 1,
-    substring = 2,
-    fuzzy = 3,
-    wildcard = 4,
+    lemma = 1,
+    prefix = 2,
+    substring = 3,
+    fuzzy = 4,
+    wildcard = 5,
 };
 
 pub const DictMeta = struct {

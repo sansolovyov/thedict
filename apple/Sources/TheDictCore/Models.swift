@@ -88,6 +88,24 @@ public struct DictionaryInfo: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+public struct LemmaPackInfo: Codable, Identifiable, Hashable, Sendable {
+    public let id: String
+    public let lang: String
+    public let title: String
+    public let source: String
+    public var enabled: Bool
+    public var sortOrder: Int32
+    public let formCount: Int64
+    public let addedAt: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id, lang, title, source, enabled
+        case sortOrder = "sort_order"
+        case formCount = "form_count"
+        case addedAt = "added_at"
+    }
+}
+
 public struct SearchHit: Codable, Identifiable, Hashable, Sendable {
     public let word: String
     public let normKey: String
@@ -96,6 +114,7 @@ public struct SearchHit: Codable, Identifiable, Hashable, Sendable {
     public let articleId: Int64
     public let snippet: String
     public let exact: Bool
+    public let lemmaFor: String?
 
     public var id: String { "\(dictId):\(articleId):\(word)" }
 
@@ -105,6 +124,7 @@ public struct SearchHit: Codable, Identifiable, Hashable, Sendable {
         case dictId = "dict_id"
         case dictTitle = "dict_title"
         case articleId = "article_id"
+        case lemmaFor = "lemma_for"
     }
 }
 
@@ -115,6 +135,7 @@ public struct LookupEntryMeta: Codable, Identifiable, Hashable, Sendable {
     public let articleId: Int64
     public let snippet: String
     public var bookmarked: Bool
+    public let lemmaFor: String?
 
     public var id: String { "\(dictId):\(articleId)" }
 
@@ -123,6 +144,7 @@ public struct LookupEntryMeta: Codable, Identifiable, Hashable, Sendable {
         case dictId = "dict_id"
         case dictTitle = "dict_title"
         case articleId = "article_id"
+        case lemmaFor = "lemma_for"
     }
 }
 
@@ -161,6 +183,8 @@ public struct LookupSectionMeta: Codable, Identifiable, Hashable, Sendable {
 public struct LookupResult: Codable, Sendable {
     public let query: String
     public let found: Bool
+    public let resolvedLemmas: [String]
+    public let alsoLemmas: [String]
     public let entries: [LookupEntryMeta]
     public let sections: [LookupSectionMeta]
     public let html: String
@@ -168,12 +192,16 @@ public struct LookupResult: Codable, Sendable {
     public init(
         query: String,
         found: Bool,
+        resolvedLemmas: [String] = [],
+        alsoLemmas: [String] = [],
         entries: [LookupEntryMeta],
         sections: [LookupSectionMeta] = [],
         html: String
     ) {
         self.query = query
         self.found = found
+        self.resolvedLemmas = resolvedLemmas
+        self.alsoLemmas = alsoLemmas
         self.entries = entries
         self.sections = sections
         self.html = html
@@ -181,12 +209,16 @@ public struct LookupResult: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case query, found, entries, sections, html
+        case resolvedLemmas = "resolved_lemmas"
+        case alsoLemmas = "also_lemmas"
     }
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         query = try container.decode(String.self, forKey: .query)
         found = try container.decode(Bool.self, forKey: .found)
+        resolvedLemmas = try container.decodeIfPresent([String].self, forKey: .resolvedLemmas) ?? []
+        alsoLemmas = try container.decodeIfPresent([String].self, forKey: .alsoLemmas) ?? []
         entries = try container.decode([LookupEntryMeta].self, forKey: .entries)
         sections = try container.decodeIfPresent([LookupSectionMeta].self, forKey: .sections) ?? []
         html = try container.decode(String.self, forKey: .html)

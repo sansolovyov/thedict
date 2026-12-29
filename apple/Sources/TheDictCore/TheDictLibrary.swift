@@ -139,14 +139,108 @@ public actor TheDictLibrary {
         }
     }
 
+    // MARK: - Lemma Packs (Morphology)
+
+    public func importLemmasTsv(url: URL, lang: String = "", title: String = "") throws -> LemmaPackInfo {
+        let h = handle
+        let json = try url.path.withCString { path in
+            try lang.withCString { cLang in
+                try title.withCString { cTitle in
+                    try Self.callString { err in
+                        thedict_import_lemmas_tsv(h, path, cLang, cTitle, &err)
+                    }
+                }
+            }
+        }
+        return try decode(LemmaPackInfo.self, from: json)
+    }
+
+    public func attachLemmaPack(url: URL) throws -> LemmaPackInfo {
+        let h = handle
+        let json = try url.path.withCString { path in
+            try Self.callString { err in
+                thedict_attach_lemma_pack(h, path, &err)
+            }
+        }
+        return try decode(LemmaPackInfo.self, from: json)
+    }
+
+    public func listLemmaPacks() throws -> [LemmaPackInfo] {
+        let h = handle
+        let json = try Self.callString { err in
+            thedict_list_lemma_packs(h, &err)
+        }
+        return try decode([LemmaPackInfo].self, from: json)
+    }
+
+    public func setLemmaPackEnabled(_ enabled: Bool, packId: String) throws {
+        let h = handle
+        try packId.withCString { id in
+            try Self.callStatus { err in
+                thedict_set_lemma_pack_enabled(h, id, enabled ? 1 : 0, &err)
+            }
+        }
+    }
+
+    public func removeLemmaPack(packId: String, deleteFile: Bool = true) throws {
+        let h = handle
+        try packId.withCString { id in
+            try Self.callStatus { err in
+                thedict_remove_lemma_pack(h, id, deleteFile ? 1 : 0, &err)
+            }
+        }
+    }
+
     // MARK: - Search & Lookup
 
     public func search(query: String, dictId: String? = nil, limit: UInt32 = 40) throws -> [SearchHit] {
+        let hits = try searchCore(query: query, dictId: dictId, limit: limit, extraLemmas: [])
+        let hasExactOrLemma = hits.contains { $0.exact || $0.lemmaFor != nil }
+        if !hasExactOrLemma {
+            let platformLemmas = AppleLemmatizer.lemmas(for: query)
+            if !platformLemmas.isEmpty {
+                return try searchCore(query: query, dictId: dictId, limit: limit, extraLemmas: platformLemmas)
+            }
+        }
+        return hits
+    }
+
+    public func search(
+        query: String,
+        dictId: String? = nil,
+        limit: UInt32 = 40,
+        extraLemmas: [String]
+    ) throws -> [SearchHit] {
+        try searchCore(query: query, dictId: dictId, limit: limit, extraLemmas: extraLemmas)
+    }
+
+    private func searchCore(
+        query: String,
+        dictId: String?,
+        limit: UInt32,
+        extraLemmas: [String]
+    ) throws -> [SearchHit] {
         let h = handle
-        let json = try query.withCString { q in
-            try Self.withOptionalCString(dictId) { filter in
-                try Self.callString { err in
-                    thedict_search(h, q, filter, limit, &err)
+        let json: String
+        if extraLemmas.isEmpty {
+            json = try query.withCString { q in
+                try Self.withOptionalCString(dictId) { filter in
+                    try Self.callString { err in
+                        thedict_search(h, q, filter, limit, &err)
+                    }
+                }
+            }
+        } else {
+            let cStrings = extraLemmas.map { strdup($0) }
+            defer { cStrings.forEach { free($0) } }
+            let constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+            json = try query.withCString { q in
+                try Self.withOptionalCString(dictId) { filter in
+                    try constPtrs.withUnsafeBufferPointer { buf in
+                        try Self.callString { err in
+                            thedict_search_ex(h, q, filter, limit, buf.baseAddress, buf.count, &err)
+                        }
+                    }
                 }
             }
         }
@@ -159,11 +253,81 @@ public actor TheDictLibrary {
         theme: TheDictTheme = .light,
         fontScale: Float = 1.0
     ) throws -> LookupResult {
+        let res = try lookupCore(
+            query: query,
+            dictId: dictId,
+            theme: theme,
+            fontScale: fontScale,
+            extraLemmas: []
+        )
+        if !res.found {
+            let platformLemmas = AppleLemmatizer.lemmas(for: query)
+            if !platformLemmas.isEmpty {
+                return try lookupCore(
+                    query: query,
+                    dictId: dictId,
+                    theme: theme,
+                    fontScale: fontScale,
+                    extraLemmas: platformLemmas
+                )
+            }
+        }
+        return res
+    }
+
+    public func lookup(
+        query: String,
+        dictId: String? = nil,
+        theme: TheDictTheme = .light,
+        fontScale: Float = 1.0,
+        extraLemmas: [String]
+    ) throws -> LookupResult {
+        try lookupCore(
+            query: query,
+            dictId: dictId,
+            theme: theme,
+            fontScale: fontScale,
+            extraLemmas: extraLemmas
+        )
+    }
+
+    private func lookupCore(
+        query: String,
+        dictId: String?,
+        theme: TheDictTheme,
+        fontScale: Float,
+        extraLemmas: [String]
+    ) throws -> LookupResult {
         let h = handle
-        let json = try query.withCString { q in
-            try Self.withOptionalCString(dictId) { filter in
-                try Self.callString { err in
-                    thedict_lookup_html(h, q, filter, theme.rawValue, fontScale, &err)
+        let json: String
+        if extraLemmas.isEmpty {
+            json = try query.withCString { q in
+                try Self.withOptionalCString(dictId) { filter in
+                    try Self.callString { err in
+                        thedict_lookup_html(h, q, filter, theme.rawValue, fontScale, &err)
+                    }
+                }
+            }
+        } else {
+            let cStrings = extraLemmas.map { strdup($0) }
+            defer { cStrings.forEach { free($0) } }
+            let constPtrs: [UnsafePointer<CChar>?] = cStrings.map { UnsafePointer($0) }
+            json = try query.withCString { q in
+                try Self.withOptionalCString(dictId) { filter in
+                    try constPtrs.withUnsafeBufferPointer { buf in
+                        try Self.callString { err in
+                            thedict_lookup_html_ex(
+                                h,
+                                q,
+                                filter,
+                                theme.rawValue,
+                                fontScale,
+                                buf.baseAddress,
+                                buf.count,
+                                &err
+                            )
+                        }
+                    }
                 }
             }
         }

@@ -2,6 +2,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const sqlite = @import("sqlite.zig");
 const dict_db = @import("dict_db.zig");
+const morphology = @import("morphology.zig");
 const render = @import("render.zig");
 const text = @import("text.zig");
 const fs_util = @import("fs_util.zig");
@@ -44,12 +45,45 @@ const OpenDict = struct {
     }
 };
 
+pub const LemmaPackRecord = struct {
+    id: []u8,
+    path: []u8,
+    lang: []u8,
+    title: []u8,
+    source: []u8,
+    enabled: bool,
+    sort_order: i32,
+    form_count: i64,
+    added_at: i64,
+
+    pub fn deinit(self: *LemmaPackRecord, allocator: Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.path);
+        allocator.free(self.lang);
+        allocator.free(self.title);
+        allocator.free(self.source);
+        self.* = undefined;
+    }
+};
+
+const OpenLemmaPack = struct {
+    record: LemmaPackRecord,
+    reader: ?morphology.Reader,
+
+    fn deinit(self: *OpenLemmaPack, allocator: Allocator) void {
+        if (self.reader) |*r| r.close();
+        self.record.deinit(allocator);
+    }
+};
+
 pub const Library = struct {
     allocator: Allocator,
     data_dir: []u8,
     dicts_dir: []u8,
+    lemmas_dir: []u8,
     db: sqlite.Db,
     dicts: std.ArrayList(OpenDict),
+    lemma_packs: std.ArrayList(OpenLemmaPack),
 
     pub fn open(allocator: Allocator, data_dir: []const u8) !*Library {
         const lib = try allocator.create(Library);
@@ -61,8 +95,12 @@ pub const Library = struct {
         const dicts_dir = try fs_util.joinPath(allocator, dir_copy, "dicts");
         errdefer allocator.free(dicts_dir);
 
+        const lemmas_dir = try fs_util.joinPath(allocator, dir_copy, "lemmas");
+        errdefer allocator.free(lemmas_dir);
+
         try fs_util.mkdirAll(allocator, dir_copy);
         try fs_util.mkdirAll(allocator, dicts_dir);
+        try fs_util.mkdirAll(allocator, lemmas_dir);
 
         const lib_db_path = try fs_util.joinPath(allocator, dir_copy, "library.db");
         defer allocator.free(lib_db_path);
@@ -84,6 +122,17 @@ pub const Library = struct {
             \\    sort_order    INTEGER NOT NULL DEFAULT 0,
             \\    css_mode      INTEGER NOT NULL DEFAULT 0,
             \\    entry_count   INTEGER NOT NULL DEFAULT 0,
+            \\    added_at      INTEGER NOT NULL
+            \\);
+            \\CREATE TABLE IF NOT EXISTS lemma_packs (
+            \\    id            TEXT PRIMARY KEY,
+            \\    path          TEXT NOT NULL,
+            \\    lang          TEXT NOT NULL DEFAULT '',
+            \\    title         TEXT NOT NULL,
+            \\    source        TEXT NOT NULL DEFAULT '',
+            \\    enabled       INTEGER NOT NULL DEFAULT 1,
+            \\    sort_order    INTEGER NOT NULL DEFAULT 0,
+            \\    form_count    INTEGER NOT NULL DEFAULT 0,
             \\    added_at      INTEGER NOT NULL
             \\);
             \\CREATE TABLE IF NOT EXISTS history (
@@ -110,18 +159,24 @@ pub const Library = struct {
             .allocator = allocator,
             .data_dir = dir_copy,
             .dicts_dir = dicts_dir,
+            .lemmas_dir = lemmas_dir,
             .db = db,
             .dicts = .empty,
+            .lemma_packs = .empty,
         };
 
         try lib.reloadDicts();
+        try lib.reloadLemmaPacks();
         return lib;
     }
 
     pub fn close(self: *Library) void {
         for (self.dicts.items) |*d| d.deinit(self.allocator);
         self.dicts.deinit(self.allocator);
+        for (self.lemma_packs.items) |*p| p.deinit(self.allocator);
+        self.lemma_packs.deinit(self.allocator);
         self.db.close();
+        self.allocator.free(self.lemmas_dir);
         self.allocator.free(self.dicts_dir);
         self.allocator.free(self.data_dir);
         self.allocator.destroy(self);
@@ -416,6 +471,266 @@ pub const Library = struct {
         }
     }
 
+    // --- Lemma Packs (Morphology) ---
+
+    pub fn reloadLemmaPacks(self: *Library) !void {
+        for (self.lemma_packs.items) |*p| p.deinit(self.allocator);
+        self.lemma_packs.clearRetainingCapacity();
+
+        var stmt = try self.db.prepare(
+            \\SELECT id, path, lang, title, source, enabled, sort_order, form_count, added_at
+            \\FROM lemma_packs
+            \\ORDER BY sort_order ASC, added_at ASC;
+        );
+        defer stmt.deinit();
+
+        while (try stmt.step()) {
+            var rec = LemmaPackRecord{
+                .id = try self.allocator.dupe(u8, stmt.columnText(0)),
+                .path = try self.allocator.dupe(u8, stmt.columnText(1)),
+                .lang = try self.allocator.dupe(u8, stmt.columnText(2)),
+                .title = try self.allocator.dupe(u8, stmt.columnText(3)),
+                .source = try self.allocator.dupe(u8, stmt.columnText(4)),
+                .enabled = stmt.columnInt(5) != 0,
+                .sort_order = stmt.columnInt(6),
+                .form_count = stmt.columnInt64(7),
+                .added_at = stmt.columnInt64(8),
+            };
+            errdefer rec.deinit(self.allocator);
+
+            const full_path = try self.resolveDictPath(rec.path);
+            defer self.allocator.free(full_path);
+
+            const reader: ?morphology.Reader = morphology.Reader.open(self.allocator, full_path) catch null;
+            try self.lemma_packs.append(self.allocator, .{
+                .record = rec,
+                .reader = reader,
+            });
+        }
+    }
+
+    fn nextUniqueLemmaPackId(self: *Library, base_slug: []const u8) ![]u8 {
+        var candidate = try self.allocator.dupe(u8, base_slug);
+        var suffix: usize = 2;
+        while (true) {
+            var exists = false;
+            for (self.lemma_packs.items) |p| {
+                if (std.mem.eql(u8, p.record.id, candidate)) {
+                    exists = true;
+                    break;
+                }
+            }
+            if (!exists) return candidate;
+            self.allocator.free(candidate);
+            candidate = try std.fmt.allocPrint(self.allocator, "{s}-{d}", .{ base_slug, suffix });
+            suffix += 1;
+        }
+    }
+
+    fn nextLemmaPackSortOrder(self: *const Library) i32 {
+        var max_order: i32 = -1;
+        for (self.lemma_packs.items) |p| {
+            if (p.record.sort_order > max_order) max_order = p.record.sort_order;
+        }
+        return max_order + 1;
+    }
+
+    /// Import a TSV (`form\tlemma[\trank]`) into `data_dir/lemmas/<id>.lemma` and register it.
+    pub fn importLemmasTsvJson(
+        self: *Library,
+        tsv_path: []const u8,
+        lang: []const u8,
+        title: []const u8,
+    ) ![]u8 {
+        const stem = fs_util.fileStem(tsv_path);
+        const slug = try text.slugify(self.allocator, if (title.len > 0) title else stem);
+        defer self.allocator.free(slug);
+        const pack_id = try self.nextUniqueLemmaPackId(slug);
+        defer self.allocator.free(pack_id);
+
+        const rel_path = try std.fmt.allocPrint(self.allocator, "lemmas/{s}.lemma", .{pack_id});
+        defer self.allocator.free(rel_path);
+        const out_path = try fs_util.joinPath(self.allocator, self.data_dir, rel_path);
+        defer self.allocator.free(out_path);
+
+        fs_util.removeFile(self.allocator, out_path);
+        errdefer fs_util.removeFile(self.allocator, out_path);
+
+        try morphology.importTsvToLemmaDb(self.allocator, tsv_path, pack_id, lang, title, out_path);
+        return try self.registerLemmaPackFile(rel_path, out_path, pack_id);
+    }
+
+    /// Attach an existing `.lemma` SQLite pack in-place without re-importing.
+    pub fn attachLemmaPackJson(self: *Library, lemma_path: []const u8) ![]u8 {
+        var r = try morphology.Reader.open(self.allocator, lemma_path);
+        var meta = try r.readMeta();
+        r.close();
+        defer meta.deinit(self.allocator);
+
+        const base = if (meta.id.len > 0) meta.id else fs_util.fileStem(lemma_path);
+        const slug = try text.slugify(self.allocator, base);
+        defer self.allocator.free(slug);
+        const pack_id = try self.nextUniqueLemmaPackId(slug);
+        defer self.allocator.free(pack_id);
+
+        return try self.registerLemmaPackFile(lemma_path, lemma_path, pack_id);
+    }
+
+    fn registerLemmaPackFile(
+        self: *Library,
+        stored_path: []const u8,
+        full_path: []const u8,
+        pack_id: []const u8,
+    ) ![]u8 {
+        var r = try morphology.Reader.open(self.allocator, full_path);
+        var meta = try r.readMeta();
+        r.close();
+        defer meta.deinit(self.allocator);
+
+        const sort_order = self.nextLemmaPackSortOrder();
+        const now = fs_util.unixTimestamp();
+
+        var stmt = try self.db.prepare(
+            \\INSERT OR REPLACE INTO lemma_packs
+            \\  (id, path, lang, title, source, enabled, sort_order, form_count, added_at)
+            \\VALUES (?1, ?2, ?3, ?4, ?5, 1, ?6, ?7, ?8);
+        );
+        defer stmt.deinit();
+        try stmt.bindText(1, pack_id);
+        try stmt.bindText(2, stored_path);
+        try stmt.bindText(3, meta.lang);
+        try stmt.bindText(4, meta.title);
+        try stmt.bindText(5, meta.source);
+        try stmt.bindInt(6, sort_order);
+        try stmt.bindInt64(7, meta.form_count);
+        try stmt.bindInt64(8, now);
+        try stmt.execStep();
+
+        try self.reloadLemmaPacks();
+
+        for (self.lemma_packs.items) |p| {
+            if (std.mem.eql(u8, p.record.id, pack_id)) {
+                return try formatLemmaPackRecordJson(self.allocator, &p.record);
+            }
+        }
+        return error.LemmaPackNotFound;
+    }
+
+    pub fn listLemmaPacksJson(self: *Library) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+
+        try w.writeByte('[');
+        for (self.lemma_packs.items, 0..) |p, i| {
+            if (i > 0) try w.writeByte(',');
+            try writeLemmaPackRecordJson(w, &p.record);
+        }
+        try w.writeByte(']');
+        return try out.toOwnedSlice();
+    }
+
+    pub fn setLemmaPackEnabled(self: *Library, pack_id: []const u8, enabled: bool) !void {
+        var stmt = try self.db.prepare("UPDATE lemma_packs SET enabled = ?1 WHERE id = ?2;");
+        defer stmt.deinit();
+        try stmt.bindInt(1, if (enabled) 1 else 0);
+        try stmt.bindText(2, pack_id);
+        try stmt.execStep();
+        try self.reloadLemmaPacks();
+    }
+
+    pub fn removeLemmaPack(self: *Library, pack_id: []const u8, delete_file: bool) !void {
+        var path_to_delete: ?[]u8 = null;
+        defer if (path_to_delete) |p| self.allocator.free(p);
+
+        if (delete_file) {
+            for (self.lemma_packs.items) |p| {
+                if (std.mem.eql(u8, p.record.id, pack_id)) {
+                    path_to_delete = try self.resolveDictPath(p.record.path);
+                    break;
+                }
+            }
+        }
+
+        var stmt = try self.db.prepare("DELETE FROM lemma_packs WHERE id = ?1;");
+        defer stmt.deinit();
+        try stmt.bindText(1, pack_id);
+        try stmt.execStep();
+        try self.reloadLemmaPacks();
+
+        if (path_to_delete) |p| {
+            fs_util.removeFile(self.allocator, p);
+        }
+    }
+
+    /// Resolve normalized candidate lemmas for `norm_q` using enabled `.lemma` packs,
+    /// built-in English fallback, phrasal head-word lemmatization, and optional `extra_lemmas`.
+    fn resolveLemmas(
+        self: *Library,
+        norm_q: []const u8,
+        extra_lemmas: []const []const u8,
+    ) ![][]u8 {
+        if (norm_q.len < 2 or text.isWildcardQuery(norm_q)) return &.{};
+
+        var out: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (out.items) |s| self.allocator.free(s);
+            out.deinit(self.allocator);
+        }
+
+        const cap = morphology.MAX_LEMMA_CANDIDATES;
+
+        // 1. Enabled `.lemma` packs in sort_order
+        for (self.lemma_packs.items) |*p| {
+            if (!p.record.enabled) continue;
+            const reader = &(p.reader orelse continue);
+            try reader.lookupLemmas(self.allocator, norm_q, &out, cap);
+            if (out.items.len >= cap) break;
+        }
+
+        // 2. Built-in English fallback for single ASCII words
+        if (out.items.len < cap and std.mem.indexOfScalar(u8, norm_q, ' ') == null) {
+            try morphology.resolveEnglishBuiltin(self.allocator, norm_q, &out, cap);
+        }
+
+        // 3. Phrasal head-word fallback for 2-3 word expressions (e.g. "gave up" -> "give up")
+        if (out.items.len < cap) {
+            if (std.mem.indexOfScalar(u8, norm_q, ' ')) |first_sp| {
+                const head = norm_q[0..first_sp];
+                const tail = norm_q[first_sp..]; // includes leading space
+                var head_lemmas: std.ArrayList([]u8) = .empty;
+                defer {
+                    for (head_lemmas.items) |s| self.allocator.free(s);
+                    head_lemmas.deinit(self.allocator);
+                }
+                for (self.lemma_packs.items) |*p| {
+                    if (!p.record.enabled) continue;
+                    const reader = &(p.reader orelse continue);
+                    try reader.lookupLemmas(self.allocator, head, &head_lemmas, 4);
+                    if (head_lemmas.items.len >= 4) break;
+                }
+                if (head_lemmas.items.len < 4) {
+                    try morphology.resolveEnglishBuiltin(self.allocator, head, &head_lemmas, 4);
+                }
+                for (head_lemmas.items) |hl| {
+                    const combined = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ hl, tail });
+                    defer self.allocator.free(combined);
+                    try morphology.appendUniqueCandidate(self.allocator, &out, norm_q, combined, cap);
+                }
+            }
+        }
+
+        // 4. Platform-supplied extra lemmas (e.g. Apple NLTagger(.lemma))
+        for (extra_lemmas) |raw| {
+            if (out.items.len >= cap) break;
+            const norm_extra = try text.normalizeKey(self.allocator, raw);
+            defer self.allocator.free(norm_extra);
+            try morphology.appendUniqueCandidate(self.allocator, &out, norm_q, norm_extra, cap);
+        }
+
+        return try out.toOwnedSlice(self.allocator);
+    }
+
     const MergedHit = struct {
         word: []u8,
         norm_key: []u8,
@@ -429,25 +744,38 @@ pub const Library = struct {
         kind: dict_db.HeadwordKind,
         match_tier: dict_db.MatchTier,
         fuzzy_dist: u8,
+        lemma_for: ?[]u8 = null,
 
         fn deinit(self: *MergedHit, allocator: Allocator) void {
             allocator.free(self.word);
             allocator.free(self.norm_key);
             allocator.free(self.snippet);
+            if (self.lemma_for) |lf| allocator.free(lf);
         }
     };
 
     /// Search across all enabled dictionaries (or a single dictionary) and return ranked JSON hits.
     /// Automatically dispatches to wildcard mode when the query contains `*` or `?`.
-    /// Otherwise runs fast prefix search and falls back to FTS5 substring/fuzzy search.
+    /// Otherwise runs exact + lemma + prefix search and falls back to FTS5 substring/fuzzy search.
     pub fn searchJson(
         self: *Library,
         query: []const u8,
         dict_id_filter: ?[]const u8,
         limit: u32,
     ) ![]u8 {
+        return self.searchJsonWithLemmas(query, dict_id_filter, limit, &.{});
+    }
+
+    pub fn searchJsonWithLemmas(
+        self: *Library,
+        query: []const u8,
+        dict_id_filter: ?[]const u8,
+        limit: u32,
+        extra_lemmas: []const []const u8,
+    ) ![]u8 {
         const eff_limit: u32 = if (limit == 0) 40 else @min(limit, 200);
-        const norm_q = try text.normalizeKey(self.allocator, query);
+        const trimmed_q = std.mem.trim(u8, query, " \t\r\n");
+        const norm_q = try text.normalizeKey(self.allocator, trimmed_q);
         defer self.allocator.free(norm_q);
 
         if (norm_q.len == 0) return try self.allocator.dupe(u8, "[]");
@@ -496,7 +824,69 @@ pub const Library = struct {
             }
         }
 
-        // 2. Fallback to FTS5 substring / fuzzy search when prefix search returned fewer than `eff_limit` hits
+        // 2. Morphology / Lemmatization tier (ranked exact < lemma < prefix < substring < fuzzy)
+        const candidate_lemmas = try self.resolveLemmas(norm_q, extra_lemmas);
+        defer {
+            for (candidate_lemmas) |s| self.allocator.free(s);
+            self.allocator.free(candidate_lemmas);
+        }
+
+        for (candidate_lemmas) |lem| {
+            for (self.dicts.items) |*d| {
+                if (!matchesFilter(d, dict_id_filter)) continue;
+                const reader = &(d.reader orelse continue);
+
+                const lem_hits = try reader.lookupExact(lem);
+                var transferred = false;
+                defer {
+                    if (!transferred) {
+                        for (lem_hits) |*h| @constCast(h).deinit(self.allocator);
+                    }
+                    self.allocator.free(lem_hits);
+                }
+
+                try merged.ensureUnusedCapacity(self.allocator, lem_hits.len);
+                transferred = true;
+
+                for (lem_hits) |h| {
+                    var hit = h;
+                    var dup = false;
+                    for (merged.items) |existing| {
+                        if (existing.article_id == hit.article_id and
+                            std.mem.eql(u8, existing.dict_id, d.record.id) and
+                            std.mem.eql(u8, existing.norm_key, hit.norm_key))
+                        {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup) {
+                        hit.deinit(self.allocator);
+                        continue;
+                    }
+                    const lf = self.allocator.dupe(u8, trimmed_q) catch |err| {
+                        hit.deinit(self.allocator);
+                        return err;
+                    };
+                    merged.appendAssumeCapacity(.{
+                        .word = hit.word,
+                        .norm_key = hit.norm_key,
+                        .dict_id = d.record.id,
+                        .dict_title = d.record.short_title,
+                        .dict_order = d.record.sort_order,
+                        .article_id = hit.article_id,
+                        .snippet = hit.snippet,
+                        .exact = false,
+                        .kind = hit.kind,
+                        .match_tier = .lemma,
+                        .fuzzy_dist = 0,
+                        .lemma_for = lf,
+                    });
+                }
+            }
+        }
+
+        // 3. Fallback to FTS5 substring / fuzzy search when still fewer than `eff_limit` hits
         if (merged.items.len < eff_limit) {
             const fallback_limit: u32 = @intCast(eff_limit - merged.items.len);
             for (self.dicts.items) |*d| {
@@ -578,7 +968,12 @@ pub const Library = struct {
             try text.writeJsonString(w, m.dict_title);
             try w.print(",\"article_id\":{d},\"snippet\":", .{m.article_id});
             try text.writeJsonString(w, m.snippet);
-            try w.print(",\"exact\":{s}}}", .{if (m.exact) "true" else "false"});
+            try w.print(",\"exact\":{s}", .{if (m.exact) "true" else "false"});
+            if (m.lemma_for) |lf| {
+                try w.writeAll(",\"lemma_for\":");
+                try text.writeJsonString(w, lf);
+            }
+            try w.writeByte('}');
         }
         try w.writeByte(']');
         return try out.toOwnedSlice();
@@ -701,12 +1096,14 @@ pub const Library = struct {
         css: []u8,
         css_mode: render.CssMode,
         bookmarked: bool,
+        lemma_for: ?[]u8 = null,
 
         fn deinit(self: *LoadedSection, allocator: Allocator) void {
             allocator.free(self.headword);
             allocator.free(self.snippet);
             allocator.free(self.html);
             allocator.free(self.css);
+            if (self.lemma_for) |lf| allocator.free(lf);
         }
     };
 
@@ -718,13 +1115,37 @@ pub const Library = struct {
         theme: render.Theme,
         font_scale: f32,
     ) ![]u8 {
-        const norm_q = try text.normalizeKey(self.allocator, query);
+        return self.lookupHtmlJsonWithLemmas(query, dict_id_filter, theme, font_scale, &.{});
+    }
+
+    pub fn lookupHtmlJsonWithLemmas(
+        self: *Library,
+        query: []const u8,
+        dict_id_filter: ?[]const u8,
+        theme: render.Theme,
+        font_scale: f32,
+        extra_lemmas: []const []const u8,
+    ) ![]u8 {
+        const trimmed_q = std.mem.trim(u8, query, " \t\r\n");
+        const norm_q = try text.normalizeKey(self.allocator, trimmed_q);
         defer self.allocator.free(norm_q);
 
         var loaded: std.ArrayList(LoadedSection) = .empty;
         defer {
             for (loaded.items) |*l| l.deinit(self.allocator);
             loaded.deinit(self.allocator);
+        }
+
+        var resolved_lemmas: std.ArrayList([]u8) = .empty;
+        defer {
+            for (resolved_lemmas.items) |s| self.allocator.free(s);
+            resolved_lemmas.deinit(self.allocator);
+        }
+
+        var also_lemmas: std.ArrayList([]u8) = .empty;
+        defer {
+            for (also_lemmas.items) |s| self.allocator.free(s);
+            also_lemmas.deinit(self.allocator);
         }
 
         if (norm_q.len > 0) {
@@ -761,9 +1182,115 @@ pub const Library = struct {
                     });
                 }
             }
+
+            const candidates = try self.resolveLemmas(norm_q, extra_lemmas);
+            defer {
+                for (candidates) |s| self.allocator.free(s);
+                self.allocator.free(candidates);
+            }
+
+            if (loaded.items.len == 0) {
+                // Fallback to lemmatized headwords when exact lookup found nothing
+                for (candidates) |lem| {
+                    var matched_any = false;
+                    var display_lemma: ?[]u8 = null;
+                    defer if (display_lemma) |dl| self.allocator.free(dl);
+
+                    for (self.dicts.items) |*d| {
+                        if (!matchesFilter(d, dict_id_filter)) continue;
+                        const reader = &(d.reader orelse continue);
+
+                        const hits = try reader.lookupExact(lem);
+                        defer {
+                            for (hits) |*h| @constCast(h).deinit(self.allocator);
+                            self.allocator.free(hits);
+                        }
+                        if (hits.len == 0) continue;
+
+                        const css = try reader.getAllCss();
+                        defer self.allocator.free(css);
+
+                        for (hits) |h| {
+                            var dup = false;
+                            for (loaded.items) |existing| {
+                                if (existing.article_id == h.article_id and
+                                    std.mem.eql(u8, existing.dict_id, d.record.id))
+                                {
+                                    dup = true;
+                                    break;
+                                }
+                            }
+                            if (dup) continue;
+
+                            var art = (try reader.getArticle(h.article_id)) orelse continue;
+                            errdefer art.deinit(self.allocator);
+
+                            const bookmarked = try self.isBookmarked(h.norm_key, d.record.id);
+                            const hw_copy = try self.allocator.dupe(u8, h.word);
+                            errdefer self.allocator.free(hw_copy);
+                            const css_copy = try self.allocator.dupe(u8, css);
+                            errdefer self.allocator.free(css_copy);
+                            const lf_copy = try self.allocator.dupe(u8, trimmed_q);
+                            errdefer self.allocator.free(lf_copy);
+
+                            try loaded.append(self.allocator, .{
+                                .dict_id = d.record.id,
+                                .dict_title = d.record.title,
+                                .dict_short_title = if (d.record.short_title.len > 0) d.record.short_title else d.record.title,
+                                .headword = hw_copy,
+                                .article_id = h.article_id,
+                                .snippet = art.snippet,
+                                .html = art.html,
+                                .css = css_copy,
+                                .css_mode = d.record.css_mode,
+                                .bookmarked = bookmarked,
+                                .lemma_for = lf_copy,
+                            });
+                            matched_any = true;
+                            if (display_lemma == null) {
+                                display_lemma = try self.allocator.dupe(u8, h.word);
+                            }
+                        }
+                    }
+
+                    if (matched_any) {
+                        const label = display_lemma orelse lem;
+                        try morphology.appendUniqueCandidate(self.allocator, &resolved_lemmas, norm_q, label, morphology.MAX_LEMMA_CANDIDATES);
+                    }
+                }
+            } else if (candidates.len > 0) {
+                // Exact match succeeded; check if valid alternate lemmas exist (e.g. "saw" -> "see")
+                for (candidates) |lem| {
+                    var found_word: ?[]u8 = null;
+                    for (self.dicts.items) |*d| {
+                        if (!matchesFilter(d, dict_id_filter)) continue;
+                        const reader = &(d.reader orelse continue);
+                        const hits = try reader.lookupExact(lem);
+                        defer {
+                            for (hits) |*h| @constCast(h).deinit(self.allocator);
+                            self.allocator.free(hits);
+                        }
+                        if (hits.len > 0) {
+                            found_word = try self.allocator.dupe(u8, hits[0].word);
+                            break;
+                        }
+                    }
+                    if (found_word) |fw| {
+                        defer self.allocator.free(fw);
+                        try morphology.appendUniqueCandidate(self.allocator, &also_lemmas, trimmed_q, fw, morphology.MAX_LEMMA_CANDIDATES);
+                    }
+                }
+            }
         }
 
-        return try self.buildLookupResponseJson(query, loaded.items, theme, font_scale);
+        return try self.buildLookupResponseJson(
+            query,
+            loaded.items,
+            resolved_lemmas.items,
+            also_lemmas.items,
+            theme,
+            font_scale,
+        );
     }
 
     pub fn renderArticleHtmlJson(
@@ -806,13 +1333,15 @@ pub const Library = struct {
             break;
         }
 
-        return try self.buildLookupResponseJson(headword, loaded.items, theme, font_scale);
+        return try self.buildLookupResponseJson(headword, loaded.items, &.{}, &.{}, theme, font_scale);
     }
 
     fn buildLookupResponseJson(
         self: *Library,
         query: []const u8,
         loaded: []const LoadedSection,
+        resolved_lemmas: []const []u8,
+        also_lemmas: []const []u8,
         theme: render.Theme,
         font_scale: f32,
     ) ![]u8 {
@@ -827,10 +1356,21 @@ pub const Library = struct {
                 .html = l.html,
                 .css = l.css,
                 .css_mode = l.css_mode,
+                .lemma_for = l.lemma_for,
             };
         }
 
-        const doc_html = try render.renderDocument(self.allocator, render_sections, theme, font_scale);
+        const also_const = try self.allocator.alloc([]const u8, also_lemmas.len);
+        defer self.allocator.free(also_const);
+        for (also_lemmas, 0..) |s, i| also_const[i] = s;
+
+        const doc_html = try render.renderDocumentWithFooter(
+            self.allocator,
+            render_sections,
+            also_const,
+            theme,
+            font_scale,
+        );
         defer self.allocator.free(doc_html);
 
         var out: std.Io.Writer.Allocating = .init(self.allocator);
@@ -839,7 +1379,17 @@ pub const Library = struct {
 
         try w.writeAll("{\"query\":");
         try text.writeJsonString(w, query);
-        try w.print(",\"found\":{s},\"entries\":[", .{if (loaded.len > 0) "true" else "false"});
+        try w.print(",\"found\":{s},\"resolved_lemmas\":[", .{if (loaded.len > 0) "true" else "false"});
+        for (resolved_lemmas, 0..) |lem, i| {
+            if (i > 0) try w.writeByte(',');
+            try text.writeJsonString(w, lem);
+        }
+        try w.writeAll("],\"also_lemmas\":[");
+        for (also_lemmas, 0..) |lem, i| {
+            if (i > 0) try w.writeByte(',');
+            try text.writeJsonString(w, lem);
+        }
+        try w.writeAll("],\"entries\":[");
         for (loaded, 0..) |l, i| {
             if (i > 0) try w.writeByte(',');
             try w.writeAll("{\"dict_id\":");
@@ -850,7 +1400,12 @@ pub const Library = struct {
             try text.writeJsonString(w, l.headword);
             try w.print(",\"article_id\":{d},\"snippet\":", .{l.article_id});
             try text.writeJsonString(w, l.snippet);
-            try w.print(",\"bookmarked\":{s}}}", .{if (l.bookmarked) "true" else "false"});
+            try w.print(",\"bookmarked\":{s}", .{if (l.bookmarked) "true" else "false"});
+            if (l.lemma_for) |lf| {
+                try w.writeAll(",\"lemma_for\":");
+                try text.writeJsonString(w, lf);
+            }
+            try w.writeByte('}');
         }
         try w.writeAll("],\"sections\":[");
         var gi: usize = 0;
@@ -1052,6 +1607,30 @@ fn writeDictRecordJson(w: *std.Io.Writer, rec: *const DictRecord) !void {
         rec.sort_order,
         @intFromEnum(rec.css_mode),
         rec.entry_count,
+        rec.added_at,
+    });
+}
+
+fn formatLemmaPackRecordJson(allocator: Allocator, rec: *const LemmaPackRecord) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try writeLemmaPackRecordJson(&out.writer, rec);
+    return try out.toOwnedSlice();
+}
+
+fn writeLemmaPackRecordJson(w: *std.Io.Writer, rec: *const LemmaPackRecord) !void {
+    try w.writeAll("{\"id\":");
+    try text.writeJsonString(w, rec.id);
+    try w.writeAll(",\"lang\":");
+    try text.writeJsonString(w, rec.lang);
+    try w.writeAll(",\"title\":");
+    try text.writeJsonString(w, rec.title);
+    try w.writeAll(",\"source\":");
+    try text.writeJsonString(w, rec.source);
+    try w.print(",\"enabled\":{s},\"sort_order\":{d},\"form_count\":{d},\"added_at\":{d}}}", .{
+        if (rec.enabled) "true" else "false",
+        rec.sort_order,
+        rec.form_count,
         rec.added_at,
     });
 }
@@ -1338,4 +1917,202 @@ test "Library lookupHtmlJson emits grouped sections metadata and collapsible HTM
     try std.testing.expect(!parsed_missing.value.found);
     try std.testing.expectEqual(@as(usize, 0), parsed_missing.value.entries.len);
     try std.testing.expectEqual(@as(usize, 0), parsed_missing.value.sections.len);
+}
+
+test "Library morphology search ranking, lookup fallback, also_lemmas footer, and lemma packs" {
+    const gpa = std.testing.allocator;
+    const base_dir = "/tmp/thedict_lib_morphology_test";
+    const d1_path = base_dir ++ "/dict1.thedict";
+    const tsv_path = base_dir ++ "/uk.tsv";
+    defer {
+        fs_util.removeFile(gpa, d1_path);
+        fs_util.removeFile(gpa, tsv_path);
+        fs_util.removeFile(gpa, base_dir ++ "/lemmas/ukrainian-lemmas.lemma");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-wal");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-shm");
+        fs_util.removeDir(gpa, base_dir ++ "/lemmas");
+        fs_util.removeDir(gpa, base_dir ++ "/dicts");
+        fs_util.removeDir(gpa, base_dir);
+    }
+
+    try fs_util.mkdirAll(gpa, base_dir);
+
+    {
+        var w = try dict_db.Writer.create(gpa, d1_path);
+        defer w.deinit();
+        const a_go = try w.addArticle("<p>To move or travel.</p>", "go");
+        try w.addHeadword("go", a_go, .primary);
+        const a_wentworth = try w.addArticle("<p>A surname.</p>", "wentworth");
+        try w.addHeadword("wentworth", a_wentworth, .primary);
+        const a_run = try w.addArticle("<p>To move swiftly on foot.</p>", "run");
+        try w.addHeadword("run", a_run, .primary);
+        const a_running = try w.addArticle("<p>The act of moving swiftly.</p>", "running");
+        try w.addHeadword("running", a_running, .primary);
+        const a_running_board = try w.addArticle("<p>A narrow footboard.</p>", "running board");
+        try w.addHeadword("running board", a_running_board, .primary);
+        const a_saw = try w.addArticle("<p>A toothed cutting tool.</p>", "saw");
+        try w.addHeadword("saw", a_saw, .primary);
+        const a_see = try w.addArticle("<p>To perceive with the eyes.</p>", "see");
+        try w.addHeadword("see", a_see, .primary);
+        const a_pity = try w.addArticle("<p>Вирушити кудись.</p>", "піти");
+        try w.addHeadword("піти", a_pity, .primary);
+        const a_myaso = try w.addArticle("<p>Харчовий продукт.</p>", "м'ясо");
+        try w.addHeadword("м'ясо", a_myaso, .primary);
+        const a_gehen = try w.addArticle("<p>To go (German).</p>", "gehen");
+        try w.addHeadword("gehen", a_gehen, .primary);
+        try w.finish("morph-dict", "Morph Test Dict", "Morph", "", "native");
+    }
+
+    try fs_util.writeFile(
+        gpa,
+        tsv_path,
+        "пішла\tпіти\t0\nм’яса\tм'ясо\t0\n",
+    );
+
+    const lib = try Library.open(gpa, base_dir);
+    defer lib.close();
+
+    const j1 = try lib.attachDictJson(d1_path);
+    gpa.free(j1);
+
+    const Hit = struct {
+        word: []const u8,
+        exact: bool,
+        lemma_for: ?[]const u8 = null,
+    };
+
+    // 1. "run" -> exact "run" before prefix "running"
+    {
+        const js = try lib.searchJson("run", null, 10);
+        defer gpa.free(js);
+        const parsed = try std.json.parseFromSlice([]Hit, gpa, js, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.len >= 2);
+        try std.testing.expectEqualStrings("run", parsed.value[0].word);
+        try std.testing.expect(parsed.value[0].exact);
+        try std.testing.expectEqualStrings("running", parsed.value[1].word);
+    }
+
+    // 2. "runn" -> prefix "running" first (no lemma for partial prefix)
+    {
+        const js = try lib.searchJson("runn", null, 10);
+        defer gpa.free(js);
+        const parsed = try std.json.parseFromSlice([]Hit, gpa, js, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.len >= 1);
+        try std.testing.expectEqualStrings("running", parsed.value[0].word);
+        try std.testing.expect(parsed.value[0].lemma_for == null);
+    }
+
+    // 3. "running" -> exact "running", then lemma "run" (<- running), then prefix "running board"
+    {
+        const js = try lib.searchJson("running", null, 10);
+        defer gpa.free(js);
+        const parsed = try std.json.parseFromSlice([]Hit, gpa, js, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 3), parsed.value.len);
+        try std.testing.expectEqualStrings("running", parsed.value[0].word);
+        try std.testing.expect(parsed.value[0].exact);
+        try std.testing.expectEqualStrings("run", parsed.value[1].word);
+        try std.testing.expectEqualStrings("running", parsed.value[1].lemma_for.?);
+        try std.testing.expectEqualStrings("running board", parsed.value[2].word);
+        try std.testing.expect(parsed.value[2].lemma_for == null);
+    }
+
+    // 4. "went" -> lemma "go" (<- went) before prefix "wentworth"
+    {
+        const js = try lib.searchJson("went", null, 10);
+        defer gpa.free(js);
+        const parsed = try std.json.parseFromSlice([]Hit, gpa, js, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 2), parsed.value.len);
+        try std.testing.expectEqualStrings("go", parsed.value[0].word);
+        try std.testing.expectEqualStrings("went", parsed.value[0].lemma_for.?);
+        try std.testing.expectEqualStrings("wentworth", parsed.value[1].word);
+    }
+
+    const LookupEntry = struct {
+        headword: []const u8,
+        lemma_for: ?[]const u8 = null,
+    };
+    const LookupResp = struct {
+        query: []const u8,
+        found: bool,
+        resolved_lemmas: [][]const u8,
+        also_lemmas: [][]const u8,
+        entries: []LookupEntry,
+        html: []const u8,
+    };
+
+    // 5. lookupHtmlJson("went") falls back to "go" with badge
+    {
+        const js = try lib.lookupHtmlJson("went", null, .light, 1.0);
+        defer gpa.free(js);
+        const parsed = try std.json.parseFromSlice(LookupResp, gpa, js, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.found);
+        try std.testing.expectEqual(@as(usize, 1), parsed.value.resolved_lemmas.len);
+        try std.testing.expectEqualStrings("go", parsed.value.resolved_lemmas[0]);
+        try std.testing.expectEqual(@as(usize, 0), parsed.value.also_lemmas.len);
+        try std.testing.expectEqualStrings("go", parsed.value.entries[0].headword);
+        try std.testing.expectEqualStrings("went", parsed.value.entries[0].lemma_for.?);
+        try std.testing.expect(std.mem.indexOf(u8, parsed.value.html, "td-lemma-badge") != null);
+    }
+
+    // 6. lookupHtmlJson("saw") finds exact "saw" and emits bottom footer "Also a form of: see"
+    {
+        const js = try lib.lookupHtmlJson("saw", null, .light, 1.0);
+        defer gpa.free(js);
+        const parsed = try std.json.parseFromSlice(LookupResp, gpa, js, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.found);
+        try std.testing.expectEqual(@as(usize, 0), parsed.value.resolved_lemmas.len);
+        try std.testing.expectEqual(@as(usize, 1), parsed.value.also_lemmas.len);
+        try std.testing.expectEqualStrings("see", parsed.value.also_lemmas[0]);
+        try std.testing.expect(std.mem.indexOf(u8, parsed.value.html, "td-also-lemmas") != null);
+        try std.testing.expect(std.mem.indexOf(u8, parsed.value.html, "entry://see") != null);
+    }
+
+    // 7. Import Ukrainian TSV lemma pack, test Cyrillic + apostrophe normalization, disable/remove
+    {
+        const pack_json = try lib.importLemmasTsvJson(tsv_path, "uk", "Ukrainian Lemmas");
+        defer gpa.free(pack_json);
+        try std.testing.expect(std.mem.indexOf(u8, pack_json, "\"lang\":\"uk\"") != null);
+
+        const uk_lookup = try lib.lookupHtmlJson("пішла", null, .light, 1.0);
+        defer gpa.free(uk_lookup);
+        const parsed_uk = try std.json.parseFromSlice(LookupResp, gpa, uk_lookup, .{ .ignore_unknown_fields = true });
+        defer parsed_uk.deinit();
+        try std.testing.expect(parsed_uk.value.found);
+        try std.testing.expectEqualStrings("піти", parsed_uk.value.entries[0].headword);
+
+        const apo_lookup = try lib.lookupHtmlJson("мʼяса", null, .light, 1.0);
+        defer gpa.free(apo_lookup);
+        const parsed_apo = try std.json.parseFromSlice(LookupResp, gpa, apo_lookup, .{ .ignore_unknown_fields = true });
+        defer parsed_apo.deinit();
+        try std.testing.expect(parsed_apo.value.found);
+        try std.testing.expectEqualStrings("м'ясо", parsed_apo.value.entries[0].headword);
+
+        try lib.setLemmaPackEnabled("ukrainian-lemmas", false);
+        const disabled_lookup = try lib.lookupHtmlJson("пішла", null, .light, 1.0);
+        defer gpa.free(disabled_lookup);
+        const parsed_dis = try std.json.parseFromSlice(LookupResp, gpa, disabled_lookup, .{ .ignore_unknown_fields = true });
+        defer parsed_dis.deinit();
+        try std.testing.expect(!parsed_dis.value.found);
+
+        try lib.removeLemmaPack("ukrainian-lemmas", true);
+    }
+
+    // 8. Platform extra_lemmas (e.g. Apple NLTagger fallback for German "gegangen" -> "gehen")
+    {
+        const extra = [_][]const u8{"gehen"};
+        const js = try lib.lookupHtmlJsonWithLemmas("gegangen", null, .light, 1.0, &extra);
+        defer gpa.free(js);
+        const parsed = try std.json.parseFromSlice(LookupResp, gpa, js, .{ .ignore_unknown_fields = true });
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.found);
+        try std.testing.expectEqualStrings("gehen", parsed.value.entries[0].headword);
+        try std.testing.expectEqualStrings("gegangen", parsed.value.entries[0].lemma_for.?);
+    }
 }
