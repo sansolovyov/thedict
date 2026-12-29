@@ -229,7 +229,12 @@ public final class DictionaryStore {
     }
 
     private func importSingleFile(_ url: URL) async throws {
+        let nameLower = url.lastPathComponent.lowercased()
         let ext = url.pathExtension.lowercased()
+        if nameLower.hasSuffix(".dsl.dz") || ext == "dsl" {
+            _ = try await library.importDsl(url: url)
+            return
+        }
         switch ext {
         case "mdx":
             _ = try await library.importMdict(mdxURL: url)
@@ -241,7 +246,7 @@ public final class DictionaryStore {
             _ = try await library.attachDictionary(url: url)
         default:
             throw TheDictError(
-                "Unsupported file format: .\(ext). Supported: .mdx, .ifo, .slob, .thedict, or a dictionary folder."
+                "Unsupported file format: .\(ext). Supported: .mdx, .ifo, .dsl, .dsl.dz, .slob, .thedict, or a dictionary folder."
             )
         }
     }
@@ -250,7 +255,7 @@ public final class DictionaryStore {
         let discovered = try Self.discoverDictionaryFiles(in: folderURL)
         guard !discovered.isEmpty else {
             throw TheDictError(
-                "No supported dictionary files (.mdx, .ifo, .slob, .thedict) found in \"\(folderURL.lastPathComponent)\"."
+                "No supported dictionary files (.mdx, .ifo, .dsl, .dsl.dz, .slob, .thedict) found in \"\(folderURL.lastPathComponent)\"."
             )
         }
 
@@ -291,7 +296,14 @@ public final class DictionaryStore {
         for case let fileURL as URL in enumerator {
             let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey])
             guard values?.isRegularFile == true else { continue }
-            if supportedExtensions.contains(fileURL.pathExtension.lowercased()) {
+            let nameLower = fileURL.lastPathComponent.lowercased()
+            if nameLower.hasSuffix("_abrv.dsl") || nameLower.hasSuffix("_abrv.dsl.dz") {
+                continue
+            }
+            if nameLower.hasSuffix(".dsl.dz") ||
+                fileURL.pathExtension.lowercased() == "dsl" ||
+                supportedExtensions.contains(fileURL.pathExtension.lowercased())
+            {
                 found.append(fileURL)
             }
         }

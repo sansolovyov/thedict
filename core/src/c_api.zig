@@ -119,6 +119,28 @@ export fn thedict_import_stardict(
     return dupCString(json);
 }
 
+export fn thedict_import_dsl(
+    lib: ?*TheDictLibrary,
+    dsl_path: ?[*:0]const u8,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const path = optSpan(dsl_path) orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const json = l.importDslJson(path) catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer c_allocator.free(json);
+    return dupCString(json);
+}
+
 export fn thedict_attach_dict(
     lib: ?*TheDictLibrary,
     thedict_path: ?[*:0]const u8,
@@ -523,4 +545,36 @@ test "C ABI thedict_import_stardict" {
     try std.testing.expect(err == null and imp != null);
     defer thedict_free_string(imp);
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(imp.?), "C ABI StarDict") != null);
+}
+
+test "C ABI thedict_import_dsl" {
+    const base_dir = "/tmp/thedict_c_abi_dsl_test";
+    const dsl_path = base_dir ++ "/sample.dsl";
+    defer {
+        td.fs_util.removeFile(c_allocator, dsl_path);
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/dicts/sample.thedict");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db-wal");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db-shm");
+        td.fs_util.removeDir(c_allocator, base_dir ++ "/dicts");
+        td.fs_util.removeDir(c_allocator, base_dir);
+    }
+
+    try td.fs_util.mkdirAll(c_allocator, base_dir);
+    try td.fs_util.writeFile(
+        c_allocator,
+        dsl_path,
+        "#NAME \"C ABI Lingvo DSL\"\n#INDEX_LANGUAGE \"English\"\n#CONTENTS_LANGUAGE \"Ukrainian\"\n\nhello\n\t[m1][trn]привіт[/trn][/m]\n",
+    );
+
+    var err: ?[*:0]u8 = null;
+    const lib = thedict_open(base_dir, &err);
+    try std.testing.expect(err == null and lib != null);
+    defer thedict_close(lib);
+
+    const imp = thedict_import_dsl(lib, dsl_path, &err);
+    try std.testing.expect(err == null and imp != null);
+    defer thedict_free_string(imp);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(imp.?), "C ABI Lingvo DSL") != null);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(imp.?), "\"source_format\":\"dsl\"") != null);
 }

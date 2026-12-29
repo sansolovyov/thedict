@@ -161,6 +161,26 @@ pub fn renderDocument(
         \\.td-body .sd-ex {{ color: var(--td-fg-muted); font-style: italic; margin: 0.25em 0 0.25em 1em; }}
         \\.td-body .sd-co {{ color: var(--td-fg-muted); font-size: 0.92em; }}
         \\.td-body .sd-abr {{ color: var(--td-fg-muted); font-style: italic; }}
+        \\/* Clean defaults for ABBYY Lingvo DSL entries */
+        \\.td-body .dsl-m {{ margin: 0.15em 0; }}
+        \\.td-body .dsl-m0 {{ margin-left: 0; }}
+        \\.td-body .dsl-m1 {{ margin-left: 0; }}
+        \\.td-body .dsl-m2 {{ margin-left: 1.1em; }}
+        \\.td-body .dsl-m3 {{ margin-left: 2.2em; }}
+        \\.td-body .dsl-m4 {{ margin-left: 3.3em; }}
+        \\.td-body .dsl-m5 {{ margin-left: 4.4em; }}
+        \\.td-body .dsl-m6 {{ margin-left: 5.5em; }}
+        \\.td-body .dsl-m7 {{ margin-left: 6.6em; }}
+        \\.td-body .dsl-m8 {{ margin-left: 7.7em; }}
+        \\.td-body .dsl-m9 {{ margin-left: 8.8em; }}
+        \\.td-body .dsl-t {{ color: var(--td-fg-muted); font-family: var(--td-sans); }}
+        \\.td-body .dsl-p {{ color: var(--td-fg-muted); font-style: italic; font-size: 0.92em; text-decoration: none; }}
+        \\.td-body .dsl-ex {{ color: var(--td-fg-muted); font-style: italic; }}
+        \\.td-body .dsl-com {{ color: var(--td-fg-muted); font-size: 0.94em; }}
+        \\.td-body .dsl-c {{ color: var(--td-accent); }}
+        \\.td-body .dsl-stress {{ text-decoration: underline dotted; }}
+        \\.td-body .dsl-subentry {{ font-weight: 700; margin-top: 0.6em; }}
+        \\.td-body .dsl-sound {{ text-decoration: none; margin: 0 0.2em; }}
         \\</style>
         \\
     , .{
@@ -571,8 +591,8 @@ fn hasResourceExtension(url: []const u8) bool {
     var path = url;
     if (std.mem.indexOfAny(u8, path, "?#")) |idx| path = path[0..idx];
     const exts = [_][]const u8{
-        ".png",   ".jpg",  ".jpeg", ".gif",  ".webp", ".svg",
-        ".mp3",   ".wav",  ".ogg",  ".m4a",  ".aac",  ".spx",
+        ".png",   ".jpg",  ".jpeg", ".gif",  ".bmp", ".webp", ".svg",
+        ".mp3",   ".wav",  ".ogg",  ".m4a",  ".aac", ".spx",
         ".mp4",   ".webm", ".woff", ".woff2", ".ttf", ".otf",
     };
     for (exts) |ext| {

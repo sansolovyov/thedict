@@ -12,6 +12,7 @@ const usage =
     \\  import-mdict    <file.mdx> [--mdd <file.mdd>] [--css <file.css>]
     \\  import-slob     <file.slob>
     \\  import-stardict <file.ifo>
+    \\  import-dsl      <file.dsl|file.dsl.dz>
     \\  attach          <file.thedict>
     \\  list
     \\  search          <query> [--dict <id>] [--limit <n>]
@@ -78,6 +79,11 @@ pub fn main(init: std.process.Init) !void {
     } else if (std.mem.eql(u8, cmd, "import-stardict")) {
         if (idx >= args.len) return error.MissingArgument;
         const json = try lib.importStardictJson(args[idx]);
+        defer gpa.free(json);
+        try out.print("{s}\n", .{json});
+    } else if (std.mem.eql(u8, cmd, "import-dsl")) {
+        if (idx >= args.len) return error.MissingArgument;
+        const json = try lib.importDslJson(args[idx]);
         defer gpa.free(json);
         try out.print("{s}\n", .{json});
     } else if (std.mem.eql(u8, cmd, "attach")) {

@@ -68,6 +68,7 @@ public struct DictionaryInfo: Codable, Identifiable, Hashable, Sendable {
     public var sourceFormatLabel: String {
         switch sourceFormat.lowercased() {
         case "stardict": return "StarDict"
+        case "dsl": return "Lingvo DSL"
         case "mdict": return "MDict"
         case "slob": return "Slob"
         case "thedict": return "TheDict"

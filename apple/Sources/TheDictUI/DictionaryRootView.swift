@@ -409,7 +409,7 @@ public struct DictionaryRootView: View {
                 .foregroundStyle(.secondary)
             Text("No Dictionaries Installed")
                 .font(.headline)
-            Text("Import an MDict (.mdx), StarDict (.ifo), Slob (.slob), .thedict file, or a dictionary folder to get started.")
+            Text("Import an MDict (.mdx), StarDict (.ifo), Lingvo (.dsl, .dsl.dz), Slob (.slob), .thedict file, or a dictionary folder to get started.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

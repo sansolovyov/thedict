@@ -339,6 +339,7 @@ pub fn guessMimeType(path: []const u8) []const u8 {
     if (endsWithIgnoreCase(path, ".png")) return "image/png";
     if (endsWithIgnoreCase(path, ".jpg") or endsWithIgnoreCase(path, ".jpeg")) return "image/jpeg";
     if (endsWithIgnoreCase(path, ".gif")) return "image/gif";
+    if (endsWithIgnoreCase(path, ".bmp")) return "image/bmp";
     if (endsWithIgnoreCase(path, ".webp")) return "image/webp";
     if (endsWithIgnoreCase(path, ".svg")) return "image/svg+xml";
     if (endsWithIgnoreCase(path, ".woff2")) return "font/woff2";
@@ -346,8 +347,10 @@ pub fn guessMimeType(path: []const u8) []const u8 {
     if (endsWithIgnoreCase(path, ".ttf")) return "font/ttf";
     if (endsWithIgnoreCase(path, ".otf")) return "font/otf";
     if (endsWithIgnoreCase(path, ".mp3")) return "audio/mpeg";
-    if (endsWithIgnoreCase(path, ".ogg")) return "audio/ogg";
+    if (endsWithIgnoreCase(path, ".ogg") or endsWithIgnoreCase(path, ".spx")) return "audio/ogg";
     if (endsWithIgnoreCase(path, ".wav")) return "audio/wav";
+    if (endsWithIgnoreCase(path, ".m4a")) return "audio/mp4";
+    if (endsWithIgnoreCase(path, ".aac")) return "audio/aac";
     return "application/octet-stream";
 }
 

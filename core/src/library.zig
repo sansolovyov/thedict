@@ -8,6 +8,7 @@ const fs_util = @import("fs_util.zig");
 const mdict = @import("importers/mdict.zig");
 const slob = @import("importers/slob.zig");
 const stardict = @import("importers/stardict.zig");
+const dsl = @import("importers/dsl.zig");
 
 pub const DictRecord = struct {
     id: []u8,
@@ -261,6 +262,27 @@ pub const Library = struct {
         errdefer fs_util.removeFile(self.allocator, out_path);
 
         try stardict.importToDictDb(self.allocator, ifo_path, dict_id, out_path);
+        return try self.registerDictFile(rel_path, out_path, dict_id);
+    }
+
+    /// Import an ABBYY Lingvo DSL dictionary (`.dsl` or `.dsl.dz`, plus optional `.ann`,
+    /// `_abrv.dsl`, icon, and sibling media) into `data_dir/dicts/<id>.thedict` and register it.
+    pub fn importDslJson(self: *Library, dsl_path: []const u8) ![]u8 {
+        const stem = dsl.dslStem(dsl_path);
+        const slug = try text.slugify(self.allocator, stem);
+        defer self.allocator.free(slug);
+        const dict_id = try self.nextUniqueId(slug);
+        defer self.allocator.free(dict_id);
+
+        const rel_path = try std.fmt.allocPrint(self.allocator, "dicts/{s}.thedict", .{dict_id});
+        defer self.allocator.free(rel_path);
+        const out_path = try fs_util.joinPath(self.allocator, self.data_dir, rel_path);
+        defer self.allocator.free(out_path);
+
+        fs_util.removeFile(self.allocator, out_path);
+        errdefer fs_util.removeFile(self.allocator, out_path);
+
+        try dsl.importToDictDb(self.allocator, dsl_path, dict_id, out_path);
         return try self.registerDictFile(rel_path, out_path, dict_id);
     }
 

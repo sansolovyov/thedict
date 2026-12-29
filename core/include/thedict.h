@@ -66,6 +66,14 @@ char* thedict_import_stardict(
     char** err_out
 );
 
+/// Import an ABBYY Lingvo DSL dictionary (.dsl or .dsl.dz, plus optional .ann, _abrv.dsl, icon, and media).
+/// Returns a JSON object describing the imported dictionary, or NULL on error.
+char* thedict_import_dsl(
+    TheDictLibrary* lib,
+    const char* dsl_path,
+    char** err_out
+);
+
 /// Attach an existing `.thedict` SQLite dictionary file to the library.
 /// Returns a JSON object describing the dictionary, or NULL on error.
 char* thedict_attach_dict(

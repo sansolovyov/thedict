@@ -75,6 +75,20 @@ public actor TheDictLibrary {
         return try decode(DictionaryInfo.self, from: json)
     }
 
+    public func importDsl(url: URL) throws -> DictionaryInfo {
+        try importDsl(path: url.path)
+    }
+
+    public func importDsl(path: String) throws -> DictionaryInfo {
+        let h = handle
+        let json = try path.withCString { cPath in
+            try Self.callString { err in
+                thedict_import_dsl(h, cPath, &err)
+            }
+        }
+        return try decode(DictionaryInfo.self, from: json)
+    }
+
     public func attachDictionary(url: URL) throws -> DictionaryInfo {
         let h = handle
         let json = try url.path.withCString { path in
