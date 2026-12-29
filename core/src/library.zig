@@ -693,6 +693,7 @@ pub const Library = struct {
     const LoadedSection = struct {
         dict_id: []const u8,
         dict_title: []const u8,
+        dict_short_title: []const u8,
         headword: []u8,
         article_id: i64,
         snippet: []u8,
@@ -749,6 +750,7 @@ pub const Library = struct {
                     try loaded.append(self.allocator, .{
                         .dict_id = d.record.id,
                         .dict_title = d.record.title,
+                        .dict_short_title = if (d.record.short_title.len > 0) d.record.short_title else d.record.title,
                         .headword = try self.allocator.dupe(u8, h.word),
                         .article_id = h.article_id,
                         .snippet = art.snippet,
@@ -792,6 +794,7 @@ pub const Library = struct {
             try loaded.append(self.allocator, .{
                 .dict_id = d.record.id,
                 .dict_title = d.record.title,
+                .dict_short_title = if (d.record.short_title.len > 0) d.record.short_title else d.record.title,
                 .headword = try self.allocator.dupe(u8, headword),
                 .article_id = article_id,
                 .snippet = art.snippet,
@@ -848,6 +851,29 @@ pub const Library = struct {
             try w.print(",\"article_id\":{d},\"snippet\":", .{l.article_id});
             try text.writeJsonString(w, l.snippet);
             try w.print(",\"bookmarked\":{s}}}", .{if (l.bookmarked) "true" else "false"});
+        }
+        try w.writeAll("],\"sections\":[");
+        var gi: usize = 0;
+        var sec_idx: usize = 0;
+        while (gi < loaded.len) : (sec_idx += 1) {
+            const first = loaded[gi];
+            var end = gi + 1;
+            while (end < loaded.len and std.mem.eql(u8, loaded[end].dict_id, first.dict_id)) : (end += 1) {}
+            const entry_count = end - gi;
+            gi = end;
+
+            if (sec_idx > 0) try w.writeByte(',');
+            try w.writeAll("{\"dict_id\":");
+            try text.writeJsonString(w, first.dict_id);
+            try w.writeAll(",\"dict_title\":");
+            try text.writeJsonString(w, first.dict_title);
+            try w.writeAll(",\"dict_short_title\":");
+            try text.writeJsonString(w, first.dict_short_title);
+            try w.writeAll(",\"anchor_id\":");
+            const anchor_id = try std.fmt.allocPrint(self.allocator, "td-dict-{s}", .{first.dict_id});
+            defer self.allocator.free(anchor_id);
+            try text.writeJsonString(w, anchor_id);
+            try w.print(",\"entry_count\":{d}}}", .{entry_count});
         }
         try w.writeAll("],\"html\":");
         try text.writeJsonString(w, doc_html);
@@ -1201,4 +1227,115 @@ test "Library wildcard search ranks primary > alias, shorter first, and deduplic
     try std.testing.expectEqualStrings("bat", parsed_d2.value[1].word);
     try std.testing.expectEqualStrings("cat", parsed_d2.value[2].word);
     try std.testing.expectEqualStrings("wdict-two", parsed_d2.value[2].dict_id);
+}
+
+test "Library lookupHtmlJson emits grouped sections metadata and collapsible HTML for multi-dict matches" {
+    const gpa = std.testing.allocator;
+    const base_dir = "/tmp/thedict_lib_toc_sections_test";
+    const d1_path = base_dir ++ "/dict1.thedict";
+    const d2_path = base_dir ++ "/dict2.thedict";
+    defer {
+        fs_util.removeFile(gpa, d1_path);
+        fs_util.removeFile(gpa, d2_path);
+        fs_util.removeFile(gpa, base_dir ++ "/library.db");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-wal");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-shm");
+    }
+
+    try fs_util.mkdirAll(gpa, base_dir);
+
+    // Dict 1 (sort_order = 0): two homograph articles for "lead"
+    {
+        var w = try dict_db.Writer.create(gpa, d1_path);
+        defer w.deinit();
+        const a1 = try w.addArticle("<p>To guide or direct.</p>", "lead");
+        try w.addHeadword("lead", a1, .primary);
+        const a2 = try w.addArticle("<p>A heavy bluish-gray metal.</p>", "lead");
+        try w.addHeadword("lead", a2, .primary);
+        try w.finish("webster", "Webster's 1913", "Webster", "", "native");
+    }
+
+    // Dict 2 (sort_order = 1): one article for "lead"
+    {
+        var w = try dict_db.Writer.create(gpa, d2_path);
+        defer w.deinit();
+        const a1 = try w.addArticle("<p>Be in charge of.</p>", "lead");
+        try w.addHeadword("lead", a1, .primary);
+        try w.finish("oxford", "Oxford English Dictionary", "Oxford", "", "native");
+    }
+
+    const lib = try Library.open(gpa, base_dir);
+    defer lib.close();
+
+    const j1 = try lib.attachDictJson(d1_path);
+    gpa.free(j1);
+    const j2 = try lib.attachDictJson(d2_path);
+    gpa.free(j2);
+
+    const SectionMeta = struct {
+        dict_id: []const u8,
+        dict_title: []const u8,
+        dict_short_title: []const u8,
+        anchor_id: []const u8,
+        entry_count: usize,
+    };
+    const EntryMeta = struct {
+        dict_id: []const u8,
+        headword: []const u8,
+    };
+    const LookupResp = struct {
+        query: []const u8,
+        found: bool,
+        entries: []EntryMeta,
+        sections: []SectionMeta,
+        html: []const u8,
+    };
+
+    // All-dicts lookup -> 3 entries, 2 sections, collapsible <details> HTML
+    const all_json = try lib.lookupHtmlJson("lead", null, .light, 1.0);
+    defer gpa.free(all_json);
+    const parsed = try std.json.parseFromSlice(LookupResp, gpa, all_json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    try std.testing.expect(parsed.value.found);
+    try std.testing.expectEqual(@as(usize, 3), parsed.value.entries.len);
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.sections.len);
+
+    try std.testing.expectEqualStrings("webster", parsed.value.sections[0].dict_id);
+    try std.testing.expectEqualStrings("Webster's 1913", parsed.value.sections[0].dict_title);
+    try std.testing.expectEqualStrings("Webster", parsed.value.sections[0].dict_short_title);
+    try std.testing.expectEqualStrings("td-dict-webster", parsed.value.sections[0].anchor_id);
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.sections[0].entry_count);
+
+    try std.testing.expectEqualStrings("oxford", parsed.value.sections[1].dict_id);
+    try std.testing.expectEqualStrings("Oxford English Dictionary", parsed.value.sections[1].dict_title);
+    try std.testing.expectEqualStrings("Oxford", parsed.value.sections[1].dict_short_title);
+    try std.testing.expectEqualStrings("td-dict-oxford", parsed.value.sections[1].anchor_id);
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.sections[1].entry_count);
+
+    try std.testing.expect(std.mem.indexOf(u8, parsed.value.html, "<details open id=\"td-dict-webster\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, parsed.value.html, "<details open id=\"td-dict-oxford\"") != null);
+
+    // Single-dict lookup -> 2 entries, 1 section, non-collapsible <section> HTML
+    const single_json = try lib.lookupHtmlJson("lead", "webster", .light, 1.0);
+    defer gpa.free(single_json);
+    const parsed_single = try std.json.parseFromSlice(LookupResp, gpa, single_json, .{ .ignore_unknown_fields = true });
+    defer parsed_single.deinit();
+
+    try std.testing.expect(parsed_single.value.found);
+    try std.testing.expectEqual(@as(usize, 2), parsed_single.value.entries.len);
+    try std.testing.expectEqual(@as(usize, 1), parsed_single.value.sections.len);
+    try std.testing.expectEqual(@as(usize, 2), parsed_single.value.sections[0].entry_count);
+    try std.testing.expect(std.mem.indexOf(u8, parsed_single.value.html, "<section id=\"td-dict-webster\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, parsed_single.value.html, "<details") == null);
+
+    // Not found -> empty entries and sections
+    const missing_json = try lib.lookupHtmlJson("nonexistentword", null, .light, 1.0);
+    defer gpa.free(missing_json);
+    const parsed_missing = try std.json.parseFromSlice(LookupResp, gpa, missing_json, .{ .ignore_unknown_fields = true });
+    defer parsed_missing.deinit();
+
+    try std.testing.expect(!parsed_missing.value.found);
+    try std.testing.expectEqual(@as(usize, 0), parsed_missing.value.entries.len);
+    try std.testing.expectEqual(@as(usize, 0), parsed_missing.value.sections.len);
 }

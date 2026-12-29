@@ -556,6 +556,15 @@ test "C ABI thedict_import_stardict" {
     try std.testing.expect(err == null and empty_wild != null);
     defer thedict_free_string(empty_wild);
     try std.testing.expectEqualStrings("[]", std.mem.span(empty_wild.?));
+
+    // Lookup HTML via C ABI includes sections metadata and anchor ID
+    const lookup = thedict_lookup_html(lib, "Abaft", null, 0, 1.0, &err);
+    try std.testing.expect(err == null and lookup != null);
+    defer thedict_free_string(lookup);
+    const lookup_str = std.mem.span(lookup.?);
+    try std.testing.expect(std.mem.indexOf(u8, lookup_str, "\"sections\":[{") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lookup_str, "\"anchor_id\":\"td-dict-sample\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lookup_str, "id=\\\"td-dict-sample\\\"") != null);
 }
 
 test "C ABI thedict_import_dsl" {

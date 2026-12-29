@@ -121,6 +121,7 @@ pub fn renderDocument(
         \\}}
         \\.td-dict-section {{
         \\  margin-bottom: 24px;
+        \\  scroll-margin-top: 8px;
         \\}}
         \\.td-dict-section + .td-dict-section {{
         \\  padding-top: 20px;
@@ -144,6 +145,52 @@ pub fn renderDocument(
         \\  border-radius: 999px;
         \\  background: var(--td-surface);
         \\  border: 1px solid var(--td-border);
+        \\}}
+        \\/* Quick Jump / Collapsible dictionary sections */
+        \\summary.td-dict-header {{
+        \\  list-style: none;
+        \\  cursor: pointer;
+        \\  user-select: none;
+        \\  -webkit-user-select: none;
+        \\}}
+        \\summary.td-dict-header::-webkit-details-marker {{
+        \\  display: none;
+        \\}}
+        \\details.td-dict-section:not([open]) > summary.td-dict-header {{
+        \\  margin-bottom: 0;
+        \\}}
+        \\.td-dict-count {{
+        \\  display: inline-flex;
+        \\  align-items: center;
+        \\  justify-content: center;
+        \\  min-width: 18px;
+        \\  height: 18px;
+        \\  padding: 0 5px;
+        \\  border-radius: 999px;
+        \\  background: var(--td-accent-soft);
+        \\  color: var(--td-accent);
+        \\  font-size: 10px;
+        \\  font-weight: 600;
+        \\  letter-spacing: 0;
+        \\  font-variant-numeric: tabular-nums;
+        \\}}
+        \\.td-dict-chevron {{
+        \\  margin-left: auto;
+        \\  width: 7px;
+        \\  height: 7px;
+        \\  border-right: 1.5px solid var(--td-fg-muted);
+        \\  border-bottom: 1.5px solid var(--td-fg-muted);
+        \\  transform: rotate(45deg);
+        \\  transition: transform 0.16s ease;
+        \\  flex-shrink: 0;
+        \\}}
+        \\details.td-dict-section:not([open]) > summary.td-dict-header .td-dict-chevron {{
+        \\  transform: rotate(-45deg);
+        \\}}
+        \\.td-entry + .td-entry {{
+        \\  margin-top: 16px;
+        \\  padding-top: 14px;
+        \\  border-top: 1px dashed var(--td-border);
         \\}}
         \\/* Minimal universal media safety (applies in all modes including dict_raw) */
         \\.td-body img {{ max-width: 100%; height: auto; }}
@@ -441,21 +488,67 @@ pub fn renderDocument(
     if (sections.len == 0) {
         try w.writeAll("<p class=\"td-empty\" style=\"color:var(--td-fg-muted);font-family:var(--td-sans);\">No matching entries.</p>");
     } else {
-        for (sections) |sec| {
-            try w.writeAll("<section class=\"td-dict-section\" data-dict-id=\"");
-            try text.writeHtmlEscaped(w, sec.dict_id);
-            try w.writeAll("\">\n");
+        var group_count: usize = 0;
+        {
+            var gi: usize = 0;
+            while (gi < sections.len) {
+                group_count += 1;
+                const cur_id = sections[gi].dict_id;
+                gi += 1;
+                while (gi < sections.len and std.mem.eql(u8, sections[gi].dict_id, cur_id)) : (gi += 1) {}
+            }
+        }
+        const collapsible = group_count >= 2;
 
-            if (sections.len > 1 or sec.dict_title.len > 0) {
+        var gi: usize = 0;
+        while (gi < sections.len) {
+            const first = sections[gi];
+            var end = gi + 1;
+            while (end < sections.len and std.mem.eql(u8, sections[end].dict_id, first.dict_id)) : (end += 1) {}
+            const group = sections[gi..end];
+            gi = end;
+
+            if (collapsible) {
+                try w.writeAll("<details open id=\"td-dict-");
+            } else {
+                try w.writeAll("<section id=\"td-dict-");
+            }
+            try text.writeHtmlEscaped(w, first.dict_id);
+            try w.writeAll("\" class=\"td-dict-section\" data-dict-id=\"");
+            try text.writeHtmlEscaped(w, first.dict_id);
+            try w.print("\" data-entry-count=\"{d}\">\n", .{group.len});
+
+            if (collapsible) {
+                try w.writeAll("<summary class=\"td-dict-header\"><span class=\"td-dict-badge\">");
+                try text.writeHtmlEscaped(w, first.dict_title);
+                try w.writeAll("</span>");
+                if (group.len > 1) {
+                    try w.print("<span class=\"td-dict-count\">{d}</span>", .{group.len});
+                }
+                try w.writeAll("<span class=\"td-dict-chevron\" aria-hidden=\"true\"></span></summary>\n");
+            } else if (first.dict_title.len > 0) {
                 try w.writeAll("<div class=\"td-dict-header\"><span class=\"td-dict-badge\">");
-                try text.writeHtmlEscaped(w, sec.dict_title);
-                try w.writeAll("</span></div>\n");
+                try text.writeHtmlEscaped(w, first.dict_title);
+                try w.writeAll("</span>");
+                if (group.len > 1) {
+                    try w.print("<span class=\"td-dict-count\">{d}</span>", .{group.len});
+                }
+                try w.writeAll("</div>\n");
             }
 
-            const is_unified = sec.css_mode == .unified;
-            const is_raw = sec.css_mode == .dict_raw;
+            const is_unified = first.css_mode == .unified;
+            const is_raw = first.css_mode == .dict_raw;
+            var any_inline_style = false;
+            if (!is_unified and !is_raw and first.css.len == 0) {
+                for (group) |sec| {
+                    if (hasInlineStyleTag(sec.html)) {
+                        any_inline_style = true;
+                        break;
+                    }
+                }
+            }
             const use_editorial = is_unified or
-                (sec.css_mode == .dict_with_theme and sec.css.len == 0 and !hasInlineStyleTag(sec.html));
+                (first.css_mode == .dict_with_theme and first.css.len == 0 and !any_inline_style);
 
             const cls = if (is_raw)
                 "td-body td-raw"
@@ -467,18 +560,32 @@ pub fn renderDocument(
                 "td-body";
             try w.print("<div class=\"{s}\">\n", .{cls});
 
-            const cleaned = try cleanBodyHtml(allocator, sec.html, sec.dict_id, is_unified);
-            defer allocator.free(cleaned);
+            for (group) |sec| {
+                if (group.len > 1) {
+                    try w.writeAll("<div class=\"td-entry\">\n");
+                }
 
-            if (use_editorial and sec.headword.len > 0 and !bodyHasHeading(cleaned)) {
-                try w.writeAll("<h1 class=\"td-hw\">");
-                try text.writeHtmlEscaped(w, sec.headword);
-                try w.writeAll("</h1>\n");
+                const cleaned = try cleanBodyHtml(allocator, sec.html, sec.dict_id, is_unified);
+                defer allocator.free(cleaned);
+
+                if (use_editorial and sec.headword.len > 0 and !bodyHasHeading(cleaned)) {
+                    try w.writeAll("<h1 class=\"td-hw\">");
+                    try text.writeHtmlEscaped(w, sec.headword);
+                    try w.writeAll("</h1>\n");
+                }
+
+                try w.writeAll(cleaned);
+
+                if (group.len > 1) {
+                    try w.writeAll("\n</div>\n");
+                }
             }
 
-            try w.writeAll(cleaned);
-
-            try w.writeAll("\n</div>\n</section>\n");
+            if (collapsible) {
+                try w.writeAll("\n</div>\n</details>\n");
+            } else {
+                try w.writeAll("\n</div>\n</section>\n");
+            }
         }
     }
 
@@ -1217,4 +1324,101 @@ test "renderDocument skips duplicate .td-hw when body already contains heading o
     }}, .light, 1.0);
     defer gpa.free(h2_entry);
     try std.testing.expect(std.mem.indexOf(u8, h2_entry, "<h1 class=\"td-hw\">") == null);
+}
+
+test "renderDocument single dictionary uses non-collapsible section and groups homographs" {
+    const gpa = std.testing.allocator;
+
+    // 1 dict, 1 entry -> plain <section>, no <details>, no count badge, no .td-entry wrapper
+    const single = try renderDocument(gpa, &.{.{
+        .dict_id = "w1913",
+        .dict_title = "Webster's 1913",
+        .headword = "Abaft",
+        .html = "<p>Toward the stern.</p>",
+        .css = "",
+        .css_mode = .dict_with_theme,
+    }}, .light, 1.0);
+    defer gpa.free(single);
+
+    try std.testing.expect(std.mem.indexOf(u8, single, "<section id=\"td-dict-w1913\" class=\"td-dict-section\" data-dict-id=\"w1913\" data-entry-count=\"1\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, single, "<details") == null);
+    try std.testing.expect(std.mem.indexOf(u8, single, "<summary") == null);
+    try std.testing.expect(std.mem.indexOf(u8, single, "<span class=\"td-dict-count\">") == null);
+    try std.testing.expect(std.mem.indexOf(u8, single, "<div class=\"td-entry\">") == null);
+    try std.testing.expect(std.mem.indexOf(u8, single, "<script") == null);
+
+    // 1 dict, 2 homographs -> grouped into 1 non-collapsible <section data-entry-count="2"> with 2 .td-entry blocks
+    const homographs = try renderDocument(gpa, &.{
+        .{
+            .dict_id = "w1913",
+            .dict_title = "Webster's 1913",
+            .headword = "lead",
+            .html = "<p>To guide.</p>",
+            .css = "",
+            .css_mode = .dict_with_theme,
+        },
+        .{
+            .dict_id = "w1913",
+            .dict_title = "Webster's 1913",
+            .headword = "lead",
+            .html = "<p>A heavy metal.</p>",
+            .css = "",
+            .css_mode = .dict_with_theme,
+        },
+    }, .light, 1.0);
+    defer gpa.free(homographs);
+
+    try std.testing.expect(std.mem.indexOf(u8, homographs, "<section id=\"td-dict-w1913\" class=\"td-dict-section\" data-dict-id=\"w1913\" data-entry-count=\"2\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, homographs, "<details") == null);
+    try std.testing.expect(std.mem.indexOf(u8, homographs, "<span class=\"td-dict-count\">2</span>") != null);
+    // Anchor ID appears only once
+    const first_id = std.mem.indexOf(u8, homographs, "id=\"td-dict-w1913\"").?;
+    try std.testing.expect(std.mem.indexOfPos(u8, homographs, first_id + 1, "id=\"td-dict-w1913\"") == null);
+    // Both homographs wrapped in .td-entry
+    const first_entry = std.mem.indexOf(u8, homographs, "<div class=\"td-entry\">").?;
+    try std.testing.expect(std.mem.indexOfPos(u8, homographs, first_entry + 1, "<div class=\"td-entry\">") != null);
+}
+
+test "renderDocument multi-dictionary emits collapsible details cards with unique anchors" {
+    const gpa = std.testing.allocator;
+
+    const html = try renderDocument(gpa, &.{
+        .{
+            .dict_id = "w1913",
+            .dict_title = "Webster's 1913",
+            .headword = "lead",
+            .html = "<p>To guide.</p>",
+            .css = ".w { color: red; }",
+            .css_mode = .dict_with_theme,
+        },
+        .{
+            .dict_id = "w1913",
+            .dict_title = "Webster's 1913",
+            .headword = "lead",
+            .html = "<p>A heavy metal.</p>",
+            .css = ".w { color: red; }",
+            .css_mode = .dict_with_theme,
+        },
+        .{
+            .dict_id = "oxford",
+            .dict_title = "Oxford English",
+            .headword = "lead",
+            .html = "<p>Be in charge of.</p>",
+            .css = "",
+            .css_mode = .dict_with_theme,
+        },
+    }, .dark, 1.0);
+    defer gpa.free(html);
+
+    // Collapsible <details open> for both unique dicts
+    try std.testing.expect(std.mem.indexOf(u8, html, "<details open id=\"td-dict-w1913\" class=\"td-dict-section\" data-dict-id=\"w1913\" data-entry-count=\"2\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<details open id=\"td-dict-oxford\" class=\"td-dict-section\" data-dict-id=\"oxford\" data-entry-count=\"1\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<section") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<summary class=\"td-dict-header\"><span class=\"td-dict-badge\">Webster&#39;s 1913</span><span class=\"td-dict-count\">2</span><span class=\"td-dict-chevron\" aria-hidden=\"true\"></span></summary>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<summary class=\"td-dict-header\"><span class=\"td-dict-badge\">Oxford English</span><span class=\"td-dict-chevron\" aria-hidden=\"true\"></span></summary>") != null);
+    // Stylesheet for w1913 emitted only once
+    const first_css = std.mem.indexOf(u8, html, "data-dict-css=\"w1913\"").?;
+    try std.testing.expect(std.mem.indexOfPos(u8, html, first_css + 1, "data-dict-css=\"w1913\"") == null);
+    // Zero JS in render.zig output
+    try std.testing.expect(std.mem.indexOf(u8, html, "<script") == null);
 }

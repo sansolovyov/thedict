@@ -13,6 +13,8 @@ public struct DictionaryRootView: View {
     @State private var showImporter = false
     @State private var importMode: ImportPickerMode = .file
     @State private var pendingImportMode: ImportPickerMode?
+    @State private var activeSectionDictId: String?
+    @State private var scrollRequest: ArticleScrollRequest?
     @FocusState private var searchFocused: Bool
 
     private enum ImportPickerMode {
@@ -40,8 +42,13 @@ public struct DictionaryRootView: View {
             VStack(spacing: 0) {
                 searchHeader
                 activeDictionaryFilterBar
+                quickJumpBar
                 Divider()
                 contentArea
+            }
+            .onChange(of: store.currentLookup?.query) { _, _ in
+                activeSectionDictId = store.currentLookup?.sections.first?.dictId
+                scrollRequest = nil
             }
             .navigationTitle("")
             #if os(iOS)
@@ -298,6 +305,82 @@ public struct DictionaryRootView: View {
         }
     }
 
+    @ViewBuilder
+    private var quickJumpBar: some View {
+        if !store.isImporting,
+           let lookup = store.currentLookup,
+           lookup.found,
+           lookup.sections.count >= 2 {
+            let currentActiveId: String? = {
+                if let active = activeSectionDictId,
+                   lookup.sections.contains(where: { $0.dictId == active }) {
+                    return active
+                }
+                return lookup.sections.first?.dictId
+            }()
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(lookup.sections) { section in
+                            let isActive = currentActiveId == section.dictId
+                            let isCollapsed = store.collapsedDictIds.contains(section.dictId)
+                            Button {
+                                activeSectionDictId = section.dictId
+                                if isCollapsed {
+                                    store.setDictionaryCollapsed(section.dictId, collapsed: false)
+                                }
+                                scrollRequest = ArticleScrollRequest(anchorId: section.anchorId)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if isCollapsed {
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 9, weight: .semibold))
+                                    }
+                                    Text(section.dictShortTitle)
+                                        .font(.system(size: 12, weight: isActive ? .semibold : .medium))
+                                        .lineLimit(1)
+                                    if section.entryCount > 1 {
+                                        Text("\(section.entryCount)")
+                                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(
+                                                (isActive ? Color.accentColor : Color.secondary).opacity(0.16),
+                                                in: Capsule()
+                                            )
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(
+                                    isActive
+                                        ? AnyShapeStyle(Color.accentColor.opacity(0.16))
+                                        : AnyShapeStyle(.quaternary.opacity(0.6)),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                                .opacity(isCollapsed && !isActive ? 0.65 : 1.0)
+                            }
+                            .buttonStyle(.plain)
+                            .id(section.dictId)
+                            .accessibilityLabel(section.dictTitle)
+                            .accessibilityIdentifier("quick-jump-\(section.dictId)")
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 8)
+                }
+                .onChange(of: activeSectionDictId) { _, newId in
+                    guard let newId else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        proxy.scrollTo(newId, anchor: .center)
+                    }
+                }
+            }
+            .accessibilityIdentifier("quick-jump-bar")
+        }
+    }
+
     // MARK: - Main Content Area
 
     @ViewBuilder
@@ -312,9 +395,21 @@ public struct DictionaryRootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let lookup = store.currentLookup {
             #if canImport(WebKit)
-            ArticleWebView(html: lookup.html, library: store.library) { targetWord in
-                Task { await store.openWord(targetWord) }
-            }
+            ArticleWebView(
+                html: lookup.html,
+                library: store.library,
+                collapsedDictIds: store.collapsedDictIds,
+                scrollRequest: scrollRequest,
+                onNavigateWord: { targetWord in
+                    Task { await store.openWord(targetWord) }
+                },
+                onActiveSectionChange: { dictId in
+                    activeSectionDictId = dictId
+                },
+                onSectionToggle: { dictId, collapsed in
+                    store.setDictionaryCollapsed(dictId, collapsed: collapsed)
+                }
+            )
             #else
             ScrollView {
                 Text(lookup.entries.map(\.snippet).joined(separator: "\n\n"))

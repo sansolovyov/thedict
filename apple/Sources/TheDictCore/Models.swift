@@ -126,11 +126,71 @@ public struct LookupEntryMeta: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+public struct LookupSectionMeta: Codable, Identifiable, Hashable, Sendable {
+    public let dictId: String
+    public let dictTitle: String
+    public let dictShortTitle: String
+    public let anchorId: String
+    public let entryCount: Int
+
+    public var id: String { dictId }
+
+    public init(
+        dictId: String,
+        dictTitle: String,
+        dictShortTitle: String,
+        anchorId: String,
+        entryCount: Int
+    ) {
+        self.dictId = dictId
+        self.dictTitle = dictTitle
+        self.dictShortTitle = dictShortTitle
+        self.anchorId = anchorId
+        self.entryCount = entryCount
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case dictId = "dict_id"
+        case dictTitle = "dict_title"
+        case dictShortTitle = "dict_short_title"
+        case anchorId = "anchor_id"
+        case entryCount = "entry_count"
+    }
+}
+
 public struct LookupResult: Codable, Sendable {
     public let query: String
     public let found: Bool
     public let entries: [LookupEntryMeta]
+    public let sections: [LookupSectionMeta]
     public let html: String
+
+    public init(
+        query: String,
+        found: Bool,
+        entries: [LookupEntryMeta],
+        sections: [LookupSectionMeta] = [],
+        html: String
+    ) {
+        self.query = query
+        self.found = found
+        self.entries = entries
+        self.sections = sections
+        self.html = html
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case query, found, entries, sections, html
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        query = try container.decode(String.self, forKey: .query)
+        found = try container.decode(Bool.self, forKey: .found)
+        entries = try container.decode([LookupEntryMeta].self, forKey: .entries)
+        sections = try container.decodeIfPresent([LookupSectionMeta].self, forKey: .sections) ?? []
+        html = try container.decode(String.self, forKey: .html)
+    }
 }
 
 public struct HistoryItem: Codable, Identifiable, Hashable, Sendable {

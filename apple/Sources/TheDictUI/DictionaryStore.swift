@@ -10,6 +10,7 @@ public final class DictionaryStore {
     public private(set) var history: [HistoryItem] = []
     public private(set) var bookmarks: [BookmarkItem] = []
     public private(set) var currentLookup: LookupResult?
+    public private(set) var collapsedDictIds: Set<String> = []
     public private(set) var backStack: [String] = []
     public private(set) var isImporting = false
     public var errorMessage: String?
@@ -139,8 +140,12 @@ public final class DictionaryStore {
         let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        if pushHistory, let prev = currentLookup?.query, prev.caseInsensitiveCompare(trimmed) != .orderedSame {
+        let isSameWord = currentLookup?.query.caseInsensitiveCompare(trimmed) == .orderedSame
+        if pushHistory, let prev = currentLookup?.query, !isSameWord {
             backStack.append(prev)
+        }
+        if !isSameWord {
+            collapsedDictIds.removeAll()
         }
 
         do {
@@ -161,8 +166,12 @@ public final class DictionaryStore {
     }
 
     public func openHit(_ hit: SearchHit) async {
-        if let prev = currentLookup?.query, prev.caseInsensitiveCompare(hit.word) != .orderedSame {
+        let isSameWord = currentLookup?.query.caseInsensitiveCompare(hit.word) == .orderedSame
+        if let prev = currentLookup?.query, !isSameWord {
             backStack.append(prev)
+        }
+        if !isSameWord {
+            collapsedDictIds.removeAll()
         }
         do {
             // In "All" mode, show matching entries across all enabled dictionaries (like Dictionary.app);
@@ -195,6 +204,7 @@ public final class DictionaryStore {
     public func navigateBack() async {
         guard let prev = backStack.popLast() else {
             currentLookup = nil
+            collapsedDictIds.removeAll()
             return
         }
         await openWord(prev, pushHistory: false)
@@ -202,7 +212,16 @@ public final class DictionaryStore {
 
     public func closeArticle() {
         currentLookup = nil
+        collapsedDictIds.removeAll()
         backStack.removeAll()
+    }
+
+    public func setDictionaryCollapsed(_ dictId: String, collapsed: Bool) {
+        if collapsed {
+            collapsedDictIds.insert(dictId)
+        } else {
+            collapsedDictIds.remove(dictId)
+        }
     }
 
     public func rerenderCurrent() async {
