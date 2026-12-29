@@ -74,6 +74,7 @@ extern "c" fn sqlite3_bind_blob(
 extern "c" fn sqlite3_column_type(stmt: *sqlite3_stmt, col: c_int) c_int;
 extern "c" fn sqlite3_column_int(stmt: *sqlite3_stmt, col: c_int) c_int;
 extern "c" fn sqlite3_column_int64(stmt: *sqlite3_stmt, col: c_int) i64;
+extern "c" fn sqlite3_column_double(stmt: *sqlite3_stmt, col: c_int) f64;
 extern "c" fn sqlite3_column_text(stmt: *sqlite3_stmt, col: c_int) ?[*]const u8;
 extern "c" fn sqlite3_column_blob(stmt: *sqlite3_stmt, col: c_int) ?*const anyopaque;
 extern "c" fn sqlite3_column_bytes(stmt: *sqlite3_stmt, col: c_int) c_int;
@@ -215,6 +216,10 @@ pub const Stmt = struct {
 
     pub fn columnInt64(self: *const Stmt, col: c_int) i64 {
         return sqlite3_column_int64(self.handle, col);
+    }
+
+    pub fn columnDouble(self: *const Stmt, col: c_int) f64 {
+        return sqlite3_column_double(self.handle, col);
     }
 
     pub fn columnText(self: *const Stmt, col: c_int) []const u8 {

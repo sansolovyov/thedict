@@ -160,6 +160,15 @@ int32_t thedict_remove_lemma_pack(
 
 // --- Search & Lookup ---
 
+/// Progress callback invoked while building a full-text body index.
+/// `current` / `total` track aggregate articles indexed; `dict_id` is the dictionary currently being indexed.
+typedef void (*TheDictProgressCallback)(
+    uint64_t current,
+    uint64_t total,
+    const char* dict_id,
+    void* user_data
+);
+
 /// Prefix/exact, lemma, fallback, or wildcard search across enabled dictionaries
 /// (or a single dictionary if `dict_id_filter` is non-NULL/non-empty).
 /// Queries containing `*` (0+ characters) or `?` (1 Unicode codepoint) automatically use wildcard mode.
@@ -181,6 +190,38 @@ char* thedict_search_ex(
     uint32_t limit,
     const char* const* extra_lemmas,
     size_t extra_lemma_count,
+    char** err_out
+);
+
+/// Full-text search inside article bodies across enabled dictionaries (or a single dictionary)
+/// that have a built `articles_fts` index.
+/// Returns JSON array:
+/// `[{"word":"...","norm_key":"...","dict_id":"...","dict_title":"...","article_id":123,"snippet":"...","snippet_html":"...<mark>...</mark>...","exact":false,"match_tier":"body"}]`
+char* thedict_search_fulltext(
+    TheDictLibrary* lib,
+    const char* query,
+    const char* dict_id_filter,
+    uint32_t limit,
+    char** err_out
+);
+
+/// Build the FTS5 body index in-place for unindexed matching dictionaries
+/// (a single dictionary if `dict_id` is non-NULL/non-empty, or all enabled dictionaries if NULL/empty).
+/// Already-indexed dictionaries are skipped. `progress_cb` may be NULL.
+/// Returns 0 on success, -1 on error.
+int32_t thedict_build_fulltext_index(
+    TheDictLibrary* lib,
+    const char* dict_id,
+    TheDictProgressCallback progress_cb,
+    void* user_data,
+    char** err_out
+);
+
+/// Drop the FTS5 body index for `dict_id` and reclaim disk space via VACUUM.
+/// Returns 0 on success, -1 on error.
+int32_t thedict_drop_fulltext_index(
+    TheDictLibrary* lib,
+    const char* dict_id,
     char** err_out
 );
 

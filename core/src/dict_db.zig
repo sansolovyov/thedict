@@ -19,7 +19,15 @@ pub const MatchTier = enum(u8) {
     substring = 3,
     fuzzy = 4,
     wildcard = 5,
+    body = 6,
 };
+
+pub const ProgressCallback = *const fn (
+    current: u64,
+    total: u64,
+    dict_id: [*:0]const u8,
+    user_data: ?*anyopaque,
+) callconv(.c) void;
 
 pub const DictMeta = struct {
     id: []u8,
@@ -46,15 +54,18 @@ pub const SearchHit = struct {
     norm_key: []u8,
     article_id: i64,
     snippet: []u8,
+    snippet_html: ?[]u8 = null,
     exact: bool,
     kind: HeadwordKind,
     match_tier: MatchTier = .prefix,
     fuzzy_dist: u8 = 0,
+    bm25: f64 = 0.0,
 
     pub fn deinit(self: *SearchHit, allocator: Allocator) void {
         allocator.free(self.word);
         allocator.free(self.norm_key);
         allocator.free(self.snippet);
+        if (self.snippet_html) |sh| allocator.free(sh);
         self.* = undefined;
     }
 };
@@ -274,6 +285,7 @@ pub const Writer = struct {
 
         try self.db.exec(
             \\CREATE INDEX idx_headwords_norm ON headwords(norm_key, kind, id);
+            \\CREATE INDEX idx_headwords_article ON headwords(article_id, kind, id);
             \\CREATE VIRTUAL TABLE headwords_fts USING fts5(
             \\    norm_key,
             \\    content='headwords',
@@ -294,6 +306,7 @@ pub const Reader = struct {
     allocator: Allocator,
     db: sqlite.Db,
     has_fts: bool = false,
+    has_body_fts: bool = false,
 
     pub fn open(allocator: Allocator, path: []const u8) !Reader {
         var db = try sqlite.Db.openReadOnly(allocator, path);
@@ -307,7 +320,19 @@ pub const Reader = struct {
             has_fts = stmt.step() catch false;
         } else |_| {}
 
-        return .{ .allocator = allocator, .db = db, .has_fts = has_fts };
+        var has_body_fts = false;
+        if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'articles_fts' LIMIT 1;")) |s| {
+            var stmt = s;
+            defer stmt.deinit();
+            has_body_fts = stmt.step() catch false;
+        } else |_| {}
+
+        return .{
+            .allocator = allocator,
+            .db = db,
+            .has_fts = has_fts,
+            .has_body_fts = has_body_fts,
+        };
     }
 
     pub fn close(self: *Reader) void {
@@ -1006,7 +1031,319 @@ pub const Reader = struct {
         }
         return try out.toOwnedSlice(self.allocator);
     }
+
+    /// Full-text search inside article bodies using the `articles_fts` FTS5 table.
+    /// Returns hits ranked by BM25 with both plain (`snippet`) and `<mark>`-highlighted (`snippet_html`)
+    /// context snippets. Returns an empty slice if `articles_fts` is not built yet.
+    pub fn searchBody(self: *Reader, raw_query: []const u8, limit: u32) ![]SearchHit {
+        if (!self.has_body_fts or limit == 0) return &.{};
+
+        const fts_query = (try buildBodyFtsQuery(self.allocator, raw_query)) orelse return &.{};
+        defer self.allocator.free(fts_query);
+
+        var hits: std.ArrayList(SearchHit) = .empty;
+        errdefer {
+            for (hits.items) |*h| h.deinit(self.allocator);
+            hits.deinit(self.allocator);
+        }
+
+        const sql =
+            \\SELECT
+            \\    f.rowid,
+            \\    bm25(articles_fts) AS rank,
+            \\    snippet(articles_fts, 0, char(1), char(2), '…', 24),
+            \\    h.display_key,
+            \\    h.norm_key
+            \\FROM articles_fts f
+            \\JOIN headwords h ON h.id = (
+            \\    SELECT id FROM headwords
+            \\    WHERE article_id = f.rowid
+            \\    ORDER BY kind ASC, id ASC
+            \\    LIMIT 1
+            \\)
+            \\WHERE articles_fts MATCH ?1
+            \\ORDER BY rank ASC
+            \\LIMIT ?2;
+        ;
+
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        try stmt.bindText(1, fts_query);
+        try stmt.bindInt(2, @intCast(limit));
+
+        while (try stmt.step()) {
+            const article_id = stmt.columnInt64(0);
+            const rank = stmt.columnDouble(1);
+            const raw_snip = stmt.columnText(2);
+            const display_key = stmt.columnText(3);
+            const norm_key = stmt.columnText(4);
+
+            const formatted = try formatMarkedSnippet(self.allocator, raw_snip);
+            errdefer {
+                self.allocator.free(formatted.plain);
+                self.allocator.free(formatted.html);
+            }
+
+            try hits.append(self.allocator, .{
+                .word = try self.allocator.dupe(u8, display_key),
+                .norm_key = try self.allocator.dupe(u8, norm_key),
+                .article_id = article_id,
+                .snippet = formatted.plain,
+                .snippet_html = formatted.html,
+                .exact = false,
+                .kind = .primary,
+                .match_tier = .body,
+                .bm25 = rank,
+            });
+        }
+
+        return try hits.toOwnedSlice(self.allocator);
+    }
 };
+
+/// Build (or rebuild) the `articles_fts` FTS5 full-text index in-place for an existing `.thedict` file.
+/// Ensures `idx_headwords_article` exists so body hits can resolve their primary headword in O(log N).
+/// Returns the number of articles indexed.
+pub fn buildBodyFtsIndex(
+    allocator: Allocator,
+    path: []const u8,
+    dict_id_z: [*:0]const u8,
+    base_current: u64,
+    grand_total_opt: ?u64,
+    progress_cb: ?ProgressCallback,
+    user_data: ?*anyopaque,
+) !u64 {
+    var db = try sqlite.Db.openReadWrite(allocator, path);
+    defer db.close();
+
+    var local_total: u64 = 0;
+    {
+        var cnt_stmt = try db.prepare("SELECT COUNT(*) FROM articles;");
+        defer cnt_stmt.deinit();
+        if (try cnt_stmt.step()) {
+            const c = cnt_stmt.columnInt64(0);
+            if (c > 0) local_total = @intCast(c);
+        }
+    }
+
+    const eff_total: u64 = grand_total_opt orelse local_total;
+    if (progress_cb) |cb| {
+        cb(base_current, eff_total, dict_id_z, user_data);
+    }
+
+    try db.exec(
+        \\PRAGMA journal_mode = OFF;
+        \\PRAGMA synchronous = OFF;
+        \\PRAGMA temp_store = MEMORY;
+        \\PRAGMA cache_size = -32000;
+        \\BEGIN TRANSACTION;
+    );
+    errdefer db.exec("ROLLBACK;") catch {};
+
+    try db.exec(
+        \\CREATE INDEX IF NOT EXISTS idx_headwords_article ON headwords(article_id, kind, id);
+        \\DROP TABLE IF EXISTS articles_fts;
+        \\CREATE VIRTUAL TABLE articles_fts USING fts5(
+        \\    body_text,
+        \\    tokenize = 'unicode61 remove_diacritics 1'
+        \\);
+    );
+
+    var sel = try db.prepare("SELECT id, body, compression FROM articles ORDER BY id ASC;");
+    defer sel.deinit();
+
+    var ins = try db.prepare("INSERT INTO articles_fts (rowid, body_text) VALUES (?1, ?2);");
+    defer ins.deinit();
+
+    var processed: u64 = 0;
+    while (try sel.step()) {
+        const art_id = sel.columnInt64(0);
+        const body = sel.columnBlob(1);
+        const compression = sel.columnInt(2);
+
+        var html_owned: ?[]u8 = null;
+        defer if (html_owned) |h| allocator.free(h);
+
+        const html: []const u8 = switch (compression) {
+            0 => body,
+            1 => blk: {
+                const dec = try compress.zlibDecompress(allocator, body);
+                html_owned = dec;
+                break :blk dec;
+            },
+            else => continue,
+        };
+
+        const plain = try text.extractPlainText(allocator, html);
+        defer allocator.free(plain);
+
+        if (plain.len > 0) {
+            ins.reset();
+            try ins.bindInt64(1, art_id);
+            try ins.bindText(2, plain);
+            try ins.execStep();
+        }
+
+        processed += 1;
+        if (progress_cb) |cb| {
+            if ((processed & 255) == 0) {
+                cb(base_current + processed, eff_total, dict_id_z, user_data);
+            }
+        }
+    }
+
+    try db.exec(
+        \\INSERT INTO articles_fts(articles_fts) VALUES('optimize');
+        \\INSERT OR REPLACE INTO meta (key, value) VALUES ('has_body_fts', '1');
+        \\COMMIT;
+        \\PRAGMA journal_mode = DELETE;
+    );
+
+    if (progress_cb) |cb| {
+        cb(base_current + processed, eff_total, dict_id_z, user_data);
+    }
+
+    return processed;
+}
+
+/// Drop the `articles_fts` table from a `.thedict` file and reclaim disk space via `VACUUM`.
+pub fn dropBodyFtsIndex(allocator: Allocator, path: []const u8) !void {
+    var db = try sqlite.Db.openReadWrite(allocator, path);
+    defer db.close();
+
+    try db.exec(
+        \\DROP TABLE IF EXISTS articles_fts;
+        \\INSERT OR REPLACE INTO meta (key, value) VALUES ('has_body_fts', '0');
+        \\VACUUM;
+        \\PRAGMA journal_mode = DELETE;
+    );
+}
+
+const FormattedSnippet = struct {
+    plain: []u8,
+    html: []u8,
+};
+
+/// Convert an FTS5 snippet using `\x01` / `\x02` sentinels into both a clean plain-text
+/// snippet and an HTML-escaped `<mark>...</mark>` snippet.
+fn formatMarkedSnippet(allocator: Allocator, raw: []const u8) !FormattedSnippet {
+    var plain: std.ArrayList(u8) = .empty;
+    errdefer plain.deinit(allocator);
+    try plain.ensureTotalCapacity(allocator, raw.len);
+
+    var html_out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer html_out.deinit();
+    const hw = &html_out.writer;
+
+    var in_mark = false;
+    for (raw) |c| {
+        if (c == 0x01) {
+            if (!in_mark) {
+                try hw.writeAll("<mark>");
+                in_mark = true;
+            }
+            continue;
+        }
+        if (c == 0x02) {
+            if (in_mark) {
+                try hw.writeAll("</mark>");
+                in_mark = false;
+            }
+            continue;
+        }
+        try plain.append(allocator, c);
+        switch (c) {
+            '&' => try hw.writeAll("&amp;"),
+            '<' => try hw.writeAll("&lt;"),
+            '>' => try hw.writeAll("&gt;"),
+            '"' => try hw.writeAll("&quot;"),
+            '\'' => try hw.writeAll("&#39;"),
+            else => try hw.writeByte(c),
+        }
+    }
+    if (in_mark) {
+        try hw.writeAll("</mark>");
+    }
+
+    return .{
+        .plain = try plain.toOwnedSlice(allocator),
+        .html = try html_out.toOwnedSlice(),
+    };
+}
+
+fn hasWordChar(s: []const u8) bool {
+    for (s) |c| {
+        if (std.ascii.isAlphanumeric(c) or c >= 0x80) return true;
+    }
+    return false;
+}
+
+/// Build a safe FTS5 MATCH expression from user input for `articles_fts`:
+/// - Requires at least 2 Unicode codepoints.
+/// - Preserves balanced quoted phrases (`"solar system"`).
+/// - Wraps every token in quotes so FTS5 operators (`NOT`, `OR`, `AND`, `NEAR`, `+`, `-`, `:`, `*`)
+///   never trigger SQLite FTS5 syntax errors.
+/// - Adds prefix wildcard `*` to the last unquoted token when its length >= 3 codepoints.
+fn buildBodyFtsQuery(allocator: Allocator, raw_query: []const u8) !?[]u8 {
+    const trimmed = std.mem.trim(u8, raw_query, " \t\r\n");
+    if (text.utf8CodepointCount(trimmed) < 2) return null;
+
+    const Token = struct {
+        slice: []const u8,
+        quoted_phrase: bool,
+    };
+    var tokens: std.ArrayList(Token) = .empty;
+    defer tokens.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < trimmed.len and tokens.items.len < 12) {
+        while (i < trimmed.len and (trimmed[i] == ' ' or trimmed[i] == '\t' or trimmed[i] == '\r' or trimmed[i] == '\n')) : (i += 1) {}
+        if (i >= trimmed.len) break;
+
+        if (trimmed[i] == '"') {
+            if (std.mem.indexOfScalarPos(u8, trimmed, i + 1, '"')) |close_q| {
+                const inner = std.mem.trim(u8, trimmed[i + 1 .. close_q], " \t\r\n");
+                if (inner.len > 0 and hasWordChar(inner)) {
+                    try tokens.append(allocator, .{ .slice = inner, .quoted_phrase = true });
+                }
+                i = close_q + 1;
+                continue;
+            }
+            // Unclosed quote: skip the quote char and parse the rest normally
+            i += 1;
+            continue;
+        }
+
+        const start = i;
+        while (i < trimmed.len and trimmed[i] != ' ' and trimmed[i] != '\t' and trimmed[i] != '\r' and trimmed[i] != '\n' and trimmed[i] != '"') : (i += 1) {}
+        const tok = trimmed[start..i];
+        if (tok.len > 0 and hasWordChar(tok)) {
+            try tokens.append(allocator, .{ .slice = tok, .quoted_phrase = false });
+        }
+    }
+
+    if (tokens.items.len == 0) return null;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    for (tokens.items, 0..) |tok, idx| {
+        if (idx > 0) try out.append(allocator, ' ');
+        try out.append(allocator, '"');
+        for (tok.slice) |c| {
+            if (c == '"') try out.append(allocator, '"');
+            try out.append(allocator, c);
+        }
+        try out.append(allocator, '"');
+
+        const is_last = idx + 1 == tokens.items.len;
+        if (is_last and !tok.quoted_phrase and text.utf8CodepointCount(tok.slice) >= 3) {
+            try out.append(allocator, '*');
+        }
+    }
+
+    return try out.toOwnedSlice(allocator);
+}
 
 fn buildFtsPhrase(allocator: Allocator, s: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
@@ -1390,5 +1727,174 @@ test "dict_db searchWildcard covers prefix, FTS5, covering-index, UTF-8 Cyrillic
         try std.testing.expectEqual(@as(usize, 2), hits.len);
         try std.testing.expectEqualStrings("action", hits[0].word);
         try std.testing.expectEqualStrings("nation", hits[1].word);
+    }
+}
+
+test "dict_db buildBodyFtsIndex, searchBody, BM25, snippets, diacritics, and dropBodyFtsIndex" {
+    const gpa = std.testing.allocator;
+    const tmp_path = "/tmp/thedict_body_fts_test.thedict";
+    defer fs_util.removeFile(gpa, tmp_path);
+
+    {
+        var w = try Writer.create(gpa, tmp_path);
+        defer w.deinit();
+
+        const a1 = try w.addArticle(
+            "<style>.x{color:red}</style><div class=\"entry\"><p>A small European café serving espresso &amp; pastries in the solar system.</p></div>",
+            "Bistro",
+        );
+        try w.addHeadword("Bistro", a1, .primary);
+        try w.addHeadword("bistro-alias", a1, .alias);
+
+        const a2 = try w.addArticle(
+            "<div class=\"entry\"><p>Espresso espresso espresso! Strong Italian coffee brewed under pressure.</p></div>",
+            "Espresso",
+        );
+        try w.addHeadword("Espresso", a2, .primary);
+
+        const a3 = try w.addArticle(
+            "<div class=\"entry\"><p>Невеликий колючий ссавець — їжак, що живе у лісах.</p></div>",
+            "Hedgehog",
+        );
+        try w.addHeadword("Hedgehog", a3, .primary);
+
+        const a4 = try w.addArticle(
+            "<div class=\"entry\"><p>Programming in C++ and foo-bar notation for NOT OR AND tests.</p></div>",
+            "Syntax",
+        );
+        try w.addHeadword("Syntax", a4, .primary);
+
+        try w.finish("body-dict", "Body Dict", "Body", "", "native");
+    }
+
+    // Initially has_body_fts is false (not built at import time)
+    {
+        var r = try Reader.open(gpa, tmp_path);
+        defer r.close();
+        try std.testing.expect(!r.has_body_fts);
+        const empty_hits = try r.searchBody("espresso", 10);
+        defer gpa.free(empty_hits);
+        try std.testing.expectEqual(@as(usize, 0), empty_hits.len);
+    }
+
+    // Build body FTS index on demand with progress callback
+    const ProgressState = struct {
+        calls: usize = 0,
+        last_current: u64 = 0,
+        last_total: u64 = 0,
+    };
+    var pstate = ProgressState{};
+    const cb = struct {
+        fn onProgress(current: u64, total: u64, _: [*:0]const u8, ud: ?*anyopaque) callconv(.c) void {
+            const st: *ProgressState = @ptrCast(@alignCast(ud.?));
+            st.calls += 1;
+            st.last_current = current;
+            st.last_total = total;
+        }
+    }.onProgress;
+
+    const indexed = try buildBodyFtsIndex(gpa, tmp_path, "body-dict", 0, null, cb, &pstate);
+    try std.testing.expectEqual(@as(u64, 4), indexed);
+    try std.testing.expect(pstate.calls >= 2);
+    try std.testing.expectEqual(@as(u64, 4), pstate.last_current);
+    try std.testing.expectEqual(@as(u64, 4), pstate.last_total);
+
+    {
+        var r = try Reader.open(gpa, tmp_path);
+        defer r.close();
+        try std.testing.expect(r.has_body_fts);
+
+        // BM25 ranking: "espresso" appears 3 times in Espresso vs 1 time in Bistro -> Espresso ranks first
+        {
+            const hits = try r.searchBody("espresso", 10);
+            defer {
+                for (hits) |*h| @constCast(h).deinit(gpa);
+                gpa.free(hits);
+            }
+            try std.testing.expectEqual(@as(usize, 2), hits.len);
+            try std.testing.expectEqualStrings("Espresso", hits[0].word);
+            try std.testing.expectEqualStrings("Bistro", hits[1].word);
+            try std.testing.expectEqual(MatchTier.body, hits[0].match_tier);
+            try std.testing.expect(!hits[0].exact);
+            try std.testing.expect(hits[0].snippet_html != null);
+            try std.testing.expect(std.mem.indexOf(u8, hits[0].snippet_html.?, "<mark>") != null);
+            try std.testing.expect(std.mem.indexOf(u8, hits[0].snippet_html.?, "</mark>") != null);
+            // Plain snippet must not contain sentinel bytes or <mark>
+            try std.testing.expect(std.mem.indexOf(u8, hits[0].snippet, "<mark>") == null);
+            try std.testing.expect(std.mem.indexOfScalar(u8, hits[0].snippet, 0x01) == null);
+        }
+
+        // Latin diacritics folded (remove_diacritics 1): "cafe" matches "café" and HTML entities are escaped
+        {
+            const hits = try r.searchBody("cafe", 10);
+            defer {
+                for (hits) |*h| @constCast(h).deinit(gpa);
+                gpa.free(hits);
+            }
+            try std.testing.expectEqual(@as(usize, 1), hits.len);
+            try std.testing.expectEqualStrings("Bistro", hits[0].word);
+            try std.testing.expect(std.mem.indexOf(u8, hits[0].snippet_html.?, "&amp;") != null);
+        }
+
+        // Ukrainian Cyrillic: "їжак" matches, "іжак" does NOT merge with "їжак" under remove_diacritics 1
+        {
+            const hits_yi = try r.searchBody("їжак", 10);
+            defer {
+                for (hits_yi) |*h| @constCast(h).deinit(gpa);
+                gpa.free(hits_yi);
+            }
+            try std.testing.expectEqual(@as(usize, 1), hits_yi.len);
+            try std.testing.expectEqualStrings("Hedgehog", hits_yi[0].word);
+
+            const hits_i = try r.searchBody("іжак", 10);
+            defer {
+                for (hits_i) |*h| @constCast(h).deinit(gpa);
+                gpa.free(hits_i);
+            }
+            try std.testing.expectEqual(@as(usize, 0), hits_i.len);
+        }
+
+        // Quoted phrase query & prefix on last token
+        {
+            const hits = try r.searchBody("\"solar system\"", 10);
+            defer {
+                for (hits) |*h| @constCast(h).deinit(gpa);
+                gpa.free(hits);
+            }
+            try std.testing.expectEqual(@as(usize, 1), hits.len);
+            try std.testing.expectEqualStrings("Bistro", hits[0].word);
+
+            const pref_hits = try r.searchBody("espres", 10);
+            defer {
+                for (pref_hits) |*h| @constCast(h).deinit(gpa);
+                gpa.free(pref_hits);
+            }
+            try std.testing.expectEqual(@as(usize, 2), pref_hits.len);
+        }
+
+        // Special FTS5 syntax chars & operators never error
+        const tricky = [_][]const u8{
+            "c++",
+            "foo-bar",
+            "NOT OR AND",
+            "\"unclosed quote",
+            "+++ --- ???",
+            "a",
+        };
+        for (tricky) |q| {
+            const hits = try r.searchBody(q, 10);
+            defer {
+                for (hits) |*h| @constCast(h).deinit(gpa);
+                gpa.free(hits);
+            }
+        }
+    }
+
+    // Drop body FTS index and verify has_body_fts resets to false
+    try dropBodyFtsIndex(gpa, tmp_path);
+    {
+        var r = try Reader.open(gpa, tmp_path);
+        defer r.close();
+        try std.testing.expect(!r.has_body_fts);
     }
 }

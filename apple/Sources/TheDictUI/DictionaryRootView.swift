@@ -42,6 +42,7 @@ public struct DictionaryRootView: View {
             VStack(spacing: 0) {
                 searchHeader
                 activeDictionaryFilterBar
+                searchModeBar
                 quickJumpBar
                 Divider()
                 contentArea
@@ -306,6 +307,27 @@ public struct DictionaryRootView: View {
     }
 
     @ViewBuilder
+    private var searchModeBar: some View {
+        if !store.isImporting,
+           store.currentLookup == nil,
+           !store.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !store.dictionaries.isEmpty {
+            Picker("Search Mode", selection: Binding(
+                get: { store.searchMode },
+                set: { store.setSearchMode($0) }
+            )) {
+                ForEach(SearchMode.allCases, id: \.self) { mode in
+                    Text(mode.label).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
+            .accessibilityIdentifier("search-mode-picker")
+        }
+    }
+
+    @ViewBuilder
     private var quickJumpBar: some View {
         if !store.isImporting,
            let lookup = store.currentLookup,
@@ -428,61 +450,187 @@ public struct DictionaryRootView: View {
     // Redict-style dense, scannable results list with 1-line definition preview
     @ViewBuilder
     private var searchResultsList: some View {
-        if store.searchHits.isEmpty {
+        let trimmedQuery = store.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if store.isBuildingFullTextIndex {
+            VStack(spacing: 12) {
+                if let prog = store.indexingProgress, prog.total > 0 {
+                    ProgressView(value: prog.fraction)
+                        .frame(maxWidth: 220)
+                    Text("Building full-text index… \(prog.percent)%")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else {
+                    ProgressView()
+                    Text("Building full-text index…")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                }
+                if let dictId = store.indexingProgress?.dictId,
+                   !dictId.isEmpty,
+                   let dict = store.dictionaries.first(where: { $0.id == dictId }) {
+                    Text(dict.shortTitle)
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 32)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityIdentifier("fulltext-indexing-progress")
+        } else if store.searchHits.isEmpty {
             VStack(spacing: 8) {
                 Text("No matches")
                     .font(.headline)
                     .foregroundStyle(.secondary)
-                Text("Tip: use * for any characters and ? for a single character (e.g. s*dipity, ??at).")
-                    .font(.caption)
-                    .foregroundStyle(.tertiary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 32)
+                if store.searchMode == .fullText {
+                    Text("Try different words or wrap an exact phrase in quotes.")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                } else {
+                    Text("Tip: use * for any characters and ? for a single character (e.g. s*dipity, ??at).")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 32)
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            List(store.searchHits) { hit in
-                Button {
-                    searchFocused = false
-                    Task { await store.openHit(hit) }
-                } label: {
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(alignment: .firstTextBaseline, spacing: 8) {
-                            Text(hit.word)
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(.primary)
-                            if let lemmaFor = hit.lemmaFor, !lemmaFor.isEmpty {
-                                Text("← \(lemmaFor)")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(Color.accentColor)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 2)
-                                    .background(Color.accentColor.opacity(0.12), in: Capsule())
-                                    .lineLimit(1)
+            List {
+                Section {
+                    ForEach(store.searchHits) { hit in
+                        Button {
+                            searchFocused = false
+                            Task { await store.openHit(hit) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text(hit.word)
+                                        .font(.system(size: 17, weight: .semibold))
+                                        .foregroundStyle(.primary)
+                                    if let lemmaFor = hit.lemmaFor, !lemmaFor.isEmpty {
+                                        Text("← \(lemmaFor)")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(Color.accentColor)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 4)
+                                    if store.selectedDictId == nil {
+                                        Text(hit.dictTitle)
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                if let marked = hit.snippetHtml, !marked.isEmpty {
+                                    Text(Self.attributedSnippet(fromMarkedHtml: marked))
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(3)
+                                } else if !hit.snippet.isEmpty {
+                                    Text(hit.snippet)
+                                        .font(.system(size: 14))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
                             }
-                            Spacer(minLength: 4)
-                            if store.selectedDictId == nil {
-                                Text(hit.dictTitle)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
+                            .padding(.vertical, 3)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
-                        if !hit.snippet.isEmpty {
-                            Text(hit.snippet)
-                                .font(.system(size: 14))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                        }
+                        .buttonStyle(.plain)
                     }
-                    .padding(.vertical, 3)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
+                } header: {
+                    if store.isAutoFullTextFallback {
+                        Text("Matches in definitions")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .buttonStyle(.plain)
+
+                if store.searchMode == .headwords,
+                   !store.isAutoFullTextFallback,
+                   store.searchHits.count < 5,
+                   trimmedQuery.count >= 2,
+                   !DictionaryStore.isWildcardQuery(trimmedQuery) {
+                    Section {
+                        Button {
+                            store.setSearchMode(.fullText)
+                        } label: {
+                            HStack(spacing: 8) {
+                                Image(systemName: "doc.text.magnifyingglass")
+                                    .foregroundStyle(Color.accentColor)
+                                Text("Search inside definitions for “\(trimmedQuery)”")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(Color.accentColor)
+                                Spacer()
+                            }
+                            .padding(.vertical, 4)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier("search-in-definitions-footer")
+                    }
+                }
             }
             .listStyle(.plain)
         }
+    }
+
+    private static func attributedSnippet(fromMarkedHtml html: String) -> AttributedString {
+        var result = AttributedString()
+        var remaining = html[...]
+        let openTag = "<mark>"
+        let closeTag = "</mark>"
+
+        while !remaining.isEmpty {
+            if let openRange = remaining.range(of: openTag) {
+                let before = unescapeBasicHtml(String(remaining[..<openRange.lowerBound]))
+                if !before.isEmpty {
+                    result.append(AttributedString(before))
+                }
+                let afterOpen = remaining[openRange.upperBound...]
+                if let closeRange = afterOpen.range(of: closeTag) {
+                    let highlighted = unescapeBasicHtml(String(afterOpen[..<closeRange.lowerBound]))
+                    if !highlighted.isEmpty {
+                        var markAttr = AttributedString(highlighted)
+                        markAttr.font = .system(size: 14, weight: .semibold)
+                        markAttr.foregroundColor = .primary
+                        markAttr.backgroundColor = Color.accentColor.opacity(0.16)
+                        result.append(markAttr)
+                    }
+                    remaining = afterOpen[closeRange.upperBound...]
+                } else {
+                    let tail = unescapeBasicHtml(String(afterOpen))
+                    if !tail.isEmpty {
+                        result.append(AttributedString(tail))
+                    }
+                    break
+                }
+            } else {
+                let tail = unescapeBasicHtml(String(remaining))
+                if !tail.isEmpty {
+                    result.append(AttributedString(tail))
+                }
+                break
+            }
+        }
+        return result
+    }
+
+    private static func unescapeBasicHtml(_ s: String) -> String {
+        guard s.contains("&") else { return s }
+        return s
+            .replacingOccurrences(of: "&amp;", with: "&")
+            .replacingOccurrences(of: "&lt;", with: "<")
+            .replacingOccurrences(of: "&gt;", with: ">")
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#39;", with: "'")
     }
 
     @ViewBuilder
@@ -634,6 +782,14 @@ private struct DictionariesManagerView: View {
                                                 .padding(.vertical, 2)
                                                 .background(.secondary.opacity(0.14), in: Capsule())
                                                 .foregroundStyle(.secondary)
+                                            if dict.hasBodyFts {
+                                                Text("Full-text")
+                                                    .font(.caption2.weight(.medium))
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                                    .foregroundStyle(Color.accentColor)
+                                            }
                                         }
                                     }
                                 }
@@ -653,6 +809,12 @@ private struct DictionariesManagerView: View {
                             .swipeActions {
                                 Button("Delete", role: .destructive) {
                                     Task { await store.removeDictionary(dict) }
+                                }
+                                if dict.hasBodyFts {
+                                    Button("Clear Index") {
+                                        Task { await store.dropFullTextIndex(dict) }
+                                    }
+                                    .tint(.orange)
                                 }
                             }
                         }

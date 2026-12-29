@@ -13,9 +13,13 @@ public final class DictionaryStore {
     public private(set) var collapsedDictIds: Set<String> = []
     public private(set) var backStack: [String] = []
     public private(set) var isImporting = false
+    public private(set) var isAutoFullTextFallback = false
+    public private(set) var isBuildingFullTextIndex = false
+    public private(set) var indexingProgress: FullTextIndexingProgress?
     public var errorMessage: String?
 
     public var query: String = ""
+    public var searchMode: SearchMode = .headwords
     /// `nil` means "All enabled dictionaries" (like macOS Dictionary.app's All tab).
     public var selectedDictId: String? = nil
     public var themePreference: ThemePreference {
@@ -50,6 +54,7 @@ public final class DictionaryStore {
     public let library: TheDictLibrary
     private let userDefaults: UserDefaults
     private var searchTask: Task<Void, Never>?
+    private var indexingTask: Task<Void, Never>?
 
     private static let themePreferenceKey = "thedict.themePreference"
     private static let fontScaleKey = "thedict.fontScale"
@@ -89,6 +94,55 @@ public final class DictionaryStore {
         text.contains("*") || text.contains("?")
     }
 
+    public func setSearchMode(_ mode: SearchMode) {
+        guard searchMode != mode else { return }
+        searchMode = mode
+        isAutoFullTextFallback = false
+        updateQuery(query)
+    }
+
+    private func targetDictionaries(for dictFilter: String?) -> [DictionaryInfo] {
+        if let dictFilter, !dictFilter.isEmpty {
+            return dictionaries.filter { $0.id == dictFilter }
+        }
+        return dictionaries.filter(\.enabled)
+    }
+
+    private func needsFullTextIndex(for dictFilter: String?) -> Bool {
+        targetDictionaries(for: dictFilter).contains { !$0.hasBodyFts }
+    }
+
+    private func ensureFullTextIndexBuilt(dictFilter: String?) async {
+        guard needsFullTextIndex(for: dictFilter) else { return }
+        if let existing = indexingTask {
+            await existing.value
+            return
+        }
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            self.isBuildingFullTextIndex = true
+            self.indexingProgress = FullTextIndexingProgress(current: 0, total: 0, dictId: dictFilter ?? "")
+            defer {
+                self.isBuildingFullTextIndex = false
+                self.indexingProgress = nil
+                self.indexingTask = nil
+            }
+            do {
+                try await self.library.buildFullTextIndex(dictId: dictFilter) { [weak self] prog in
+                    Task { @MainActor [weak self] in
+                        self?.indexingProgress = prog
+                    }
+                }
+                self.dictionaries = try await self.library.listDictionaries()
+            } catch {
+                self.errorMessage = error.localizedDescription
+            }
+        }
+        indexingTask = task
+        await task.value
+    }
+
     public func updateQuery(_ newQuery: String) {
         query = newQuery
         searchTask?.cancel()
@@ -96,10 +150,33 @@ public final class DictionaryStore {
         let trimmed = newQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.isEmpty {
             searchHits = []
+            isAutoFullTextFallback = false
             return
         }
 
         let dictFilter = selectedDictId
+        let mode = searchMode
+
+        if mode == .fullText {
+            searchTask = Task {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard !Task.isCancelled else { return }
+                await self.ensureFullTextIndexBuilt(dictFilter: dictFilter)
+                guard !Task.isCancelled else { return }
+                let latest = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !latest.isEmpty else { return }
+                do {
+                    let hits = try await library.searchFullText(query: latest, dictId: self.selectedDictId, limit: 40)
+                    guard !Task.isCancelled else { return }
+                    self.isAutoFullTextFallback = false
+                    self.searchHits = hits
+                } catch {
+                    self.errorMessage = error.localizedDescription
+                }
+            }
+            return
+        }
+
         let delayMs = Self.isWildcardQuery(trimmed) ? 90 : 35
         searchTask = Task {
             try? await Task.sleep(for: .milliseconds(delayMs))
@@ -107,7 +184,22 @@ public final class DictionaryStore {
             do {
                 let hits = try await library.search(query: trimmed, dictId: dictFilter, limit: 40)
                 guard !Task.isCancelled else { return }
-                self.searchHits = hits
+                if !hits.isEmpty || Self.isWildcardQuery(trimmed) || trimmed.count < 2 || self.targetDictionaries(for: dictFilter).isEmpty {
+                    self.isAutoFullTextFallback = false
+                    self.searchHits = hits
+                    return
+                }
+
+                // Automatic on-demand full-text fallback when headwords yield 0 matches
+                self.searchHits = []
+                await self.ensureFullTextIndexBuilt(dictFilter: dictFilter)
+                guard !Task.isCancelled else { return }
+                let latest = self.query.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !latest.isEmpty, latest.count >= 2, !Self.isWildcardQuery(latest) else { return }
+                let bodyHits = try await library.searchFullText(query: latest, dictId: self.selectedDictId, limit: 40)
+                guard !Task.isCancelled else { return }
+                self.isAutoFullTextFallback = !bodyHits.isEmpty
+                self.searchHits = bodyHits
             } catch {
                 self.errorMessage = error.localizedDescription
             }
@@ -117,7 +209,7 @@ public final class DictionaryStore {
     public func submitQuery() async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        if Self.isWildcardQuery(trimmed) {
+        if searchMode == .fullText || Self.isWildcardQuery(trimmed) || isAutoFullTextFallback {
             if let first = searchHits.first {
                 await openHit(first)
             }
@@ -176,9 +268,9 @@ public final class DictionaryStore {
         }
         do {
             // In "All" mode, show matching entries across all enabled dictionaries (like Dictionary.app);
-            // when filtered to a single dictionary, render the exact tapped article.
+            // when filtered to a single dictionary or opening a body-text match, render the exact tapped article.
             let res: LookupResult
-            if selectedDictId == nil {
+            if selectedDictId == nil && !hit.isBodyMatch {
                 res = try await library.lookup(
                     query: hit.word,
                     dictId: nil,
@@ -384,6 +476,15 @@ public final class DictionaryStore {
             try await library.removeDictionary(dictId: dict.id, deleteFile: true)
             dictionaries = try await library.listDictionaries()
             if selectedDictId == dict.id { selectedDictId = nil }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func dropFullTextIndex(_ dict: DictionaryInfo) async {
+        do {
+            try await library.dropFullTextIndex(dictId: dict.id)
+            dictionaries = try await library.listDictionaries()
         } catch {
             errorMessage = error.localizedDescription
         }

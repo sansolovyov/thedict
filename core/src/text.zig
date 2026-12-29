@@ -574,9 +574,115 @@ pub fn slugify(allocator: Allocator, input: []const u8) ![]u8 {
     return try out.toOwnedSlice(allocator);
 }
 
+/// Extract full clean plain text from an entire article HTML body for FTS5 indexing.
+/// Unlike `extractSnippet`, scans from byte 0 (never skips content before `.def`),
+/// strips `<style>`, `<script>`, `<head>`, and `<!-- ... -->` comments, inserts spaces
+/// across block-level tags, decodes HTML entities, and collapses whitespace while
+/// preserving original case and diacritics for readable FTS5 snippets.
+pub fn extractPlainText(allocator: Allocator, html: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, @min(html.len, 1024));
+
+    var i: usize = 0;
+    var prev_space = true;
+    var skip_until_close: ?[]const u8 = null;
+
+    while (i < html.len) {
+        if (skip_until_close) |close_tag| {
+            if (indexOfIgnoreCasePos(html, i, close_tag)) |end_pos| {
+                i = end_pos + close_tag.len;
+                skip_until_close = null;
+                continue;
+            } else break;
+        }
+
+        const c = html[i];
+        if (c == '<') {
+            // HTML comment: <!-- ... -->
+            if (i + 4 <= html.len and std.mem.eql(u8, html[i .. i + 4], "<!--")) {
+                if (std.mem.indexOfPos(u8, html, i + 4, "-->")) |end_comment| {
+                    i = end_comment + 3;
+                    continue;
+                } else break;
+            }
+
+            const tag_end = std.mem.indexOfScalarPos(u8, html, i + 1, '>') orelse break;
+            const tag_body = html[i + 1 .. tag_end];
+            if (startsWithIgnoreCase(tag_body, "style")) {
+                skip_until_close = "</style>";
+            } else if (startsWithIgnoreCase(tag_body, "script")) {
+                skip_until_close = "</script>";
+            } else if (startsWithIgnoreCase(tag_body, "head")) {
+                skip_until_close = "</head>";
+            } else if (!prev_space and isBlockTag(tag_body)) {
+                try out.append(allocator, ' ');
+                prev_space = true;
+            }
+            i = tag_end + 1;
+            continue;
+        }
+
+        if (c == '&') {
+            if (std.mem.indexOfScalarPos(u8, html, i + 1, ';')) |semi| {
+                if (semi - i <= 12) {
+                    const ent = html[i + 1 .. semi];
+                    var num_buf: [4]u8 = undefined;
+                    if (decodeEntityBuf(ent, &num_buf)) |decoded| {
+                        if (std.mem.eql(u8, decoded, " ")) {
+                            if (!prev_space) {
+                                try out.append(allocator, ' ');
+                                prev_space = true;
+                            }
+                        } else {
+                            try out.appendSlice(allocator, decoded);
+                            prev_space = false;
+                        }
+                        i = semi + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+            if (!prev_space) {
+                try out.append(allocator, ' ');
+                prev_space = true;
+            }
+            i += 1;
+            continue;
+        }
+
+        const cp_len = std.unicode.utf8ByteSequenceLength(c) catch {
+            i += 1;
+            continue;
+        };
+        if (i + cp_len > html.len) break;
+        // Treat UTF-8 NBSP (U+00A0 = 0xC2 0xA0) as space
+        if (cp_len == 2 and html[i] == 0xC2 and html[i + 1] == 0xA0) {
+            if (!prev_space) {
+                try out.append(allocator, ' ');
+                prev_space = true;
+            }
+            i += 2;
+            continue;
+        }
+        try out.appendSlice(allocator, html[i .. i + cp_len]);
+        prev_space = false;
+        i += cp_len;
+    }
+
+    while (out.items.len > 0 and out.items[out.items.len - 1] == ' ') {
+        _ = out.pop();
+    }
+
+    return try out.toOwnedSlice(allocator);
+}
+
 /// Strip simple XML/HTML tags from metadata values (e.g. MDict Title/Description).
 pub fn stripHtmlTags(allocator: Allocator, html: []const u8) ![]u8 {
-    return extractSnippet(allocator, html, "", html.len);
+    return extractPlainText(allocator, html);
 }
 
 /// Decode XML character entities in MDict header attributes (`&lt;`, `&quot;`, `&#x27;`, etc.).
@@ -641,6 +747,19 @@ test "extractSnippet prefers .def and strips tags" {
     defer gpa.free(snip);
     try std.testing.expectEqualStrings("Toward the stern; & aft.", snip);
     try std.testing.expectEqualStrings("Webster's 1913", makeShortTitle("Webster's 1913 Unabridged Dictionary", 24));
+}
+
+test "extractPlainText scans full HTML including content before .def and strips comments/styles" {
+    const gpa = std.testing.allocator;
+    const html =
+        \\<style>.x { color: red; }</style>
+        \\<!-- hidden comment -->
+        \\<div class="entry"><div class="hw">Café</div><div class="etym">From French</div>
+        \\<p class="def">A small&nbsp;restaurant &amp; coffeehouse.</p><script>alert(1)</script></div>
+    ;
+    const plain = try extractPlainText(gpa, html);
+    defer gpa.free(plain);
+    try std.testing.expectEqualStrings("Café From French A small restaurant & coffeehouse.", plain);
 }
 
 test "wildcard detection and pattern parsing" {

@@ -19,6 +19,8 @@ const usage =
     \\  list-lemmas
     \\  list
     \\  search          <query> [--dict <id>] [--limit <n>]
+    \\  search-body     <query> [--dict <id>] [--limit <n>]
+    \\  index-body      [--dict <id>]
     \\  lookup          <word> [--dict <id>] [--theme light|dark|sepia] [--scale <f>] [--html-out <file.html>]
     \\  history         [--clear]
     \\  bookmarks
@@ -139,6 +141,32 @@ pub fn main(init: std.process.Init) !void {
         const json = try lib.searchJson(query, dict_filter, limit);
         defer gpa.free(json);
         try out.print("{s}\n", .{json});
+    } else if (std.mem.eql(u8, cmd, "search-body")) {
+        if (idx >= args.len) return error.MissingArgument;
+        const query = args[idx];
+        idx += 1;
+        var dict_filter: ?[]const u8 = null;
+        var limit: u32 = 20;
+        while (idx + 1 < args.len) : (idx += 2) {
+            if (std.mem.eql(u8, args[idx], "--dict")) {
+                dict_filter = args[idx + 1];
+            } else if (std.mem.eql(u8, args[idx], "--limit")) {
+                limit = std.fmt.parseInt(u32, args[idx + 1], 10) catch 20;
+            }
+        }
+        try lib.buildFullTextIndex(dict_filter, null, null);
+        const json = try lib.searchFullTextJson(query, dict_filter, limit);
+        defer gpa.free(json);
+        try out.print("{s}\n", .{json});
+    } else if (std.mem.eql(u8, cmd, "index-body")) {
+        var dict_filter: ?[]const u8 = null;
+        while (idx + 1 < args.len) : (idx += 2) {
+            if (std.mem.eql(u8, args[idx], "--dict")) {
+                dict_filter = args[idx + 1];
+            }
+        }
+        try lib.buildFullTextIndex(dict_filter, null, null);
+        try out.writeAll("{\"ok\":true}\n");
     } else if (std.mem.eql(u8, cmd, "lookup")) {
         if (idx >= args.len) return error.MissingArgument;
         const word = args[idx];

@@ -23,6 +23,7 @@ pub const DictRecord = struct {
     css_mode: render.CssMode,
     entry_count: i64,
     added_at: i64,
+    has_body_fts: bool = false,
 
     pub fn deinit(self: *DictRecord, allocator: Allocator) void {
         allocator.free(self.id);
@@ -214,6 +215,7 @@ pub const Library = struct {
             defer self.allocator.free(full_path);
 
             const reader: ?dict_db.Reader = dict_db.Reader.open(self.allocator, full_path) catch null;
+            rec.has_body_fts = if (reader) |r| r.has_body_fts else false;
             try self.dicts.append(self.allocator, .{
                 .record = rec,
                 .reader = reader,
@@ -740,17 +742,20 @@ pub const Library = struct {
         dict_order: i32,
         article_id: i64,
         snippet: []u8,
+        snippet_html: ?[]u8 = null,
         exact: bool,
         kind: dict_db.HeadwordKind,
         match_tier: dict_db.MatchTier,
         fuzzy_dist: u8,
         lemma_for: ?[]u8 = null,
+        bm25: f64 = 0.0,
 
         fn deinit(self: *MergedHit, allocator: Allocator) void {
             allocator.free(self.word);
             allocator.free(self.norm_key);
             allocator.free(self.snippet);
             if (self.lemma_for) |lf| allocator.free(lf);
+            if (self.snippet_html) |sh| allocator.free(sh);
         }
     };
 
@@ -1083,6 +1088,203 @@ pub const Library = struct {
         }
         try w.writeByte(']');
         return try out.toOwnedSlice();
+    }
+
+    /// Full-text search inside article bodies across enabled dictionaries (or a single dictionary)
+    /// that have `articles_fts` built. Ranked by BM25 across dictionaries with `<mark>`-highlighted snippets.
+    pub fn searchFullTextJson(
+        self: *Library,
+        query: []const u8,
+        dict_id_filter: ?[]const u8,
+        limit: u32,
+    ) ![]u8 {
+        const eff_limit: u32 = if (limit == 0) 40 else @min(limit, 100);
+        const per_dict_limit: u32 = @min(eff_limit, 50);
+
+        var merged: std.ArrayList(MergedHit) = .empty;
+        defer {
+            for (merged.items) |*m| m.deinit(self.allocator);
+            merged.deinit(self.allocator);
+        }
+
+        const budget_ms: i64 = 250;
+        const start_ms = fs_util.monotonicMillis();
+
+        for (self.dicts.items) |*d| {
+            if (!matchesFilter(d, dict_id_filter)) continue;
+            const reader = &(d.reader orelse continue);
+            if (!reader.has_body_fts) continue;
+
+            if (merged.items.len > 0 and fs_util.monotonicMillis() - start_ms >= budget_ms) {
+                break;
+            }
+
+            const hits = try reader.searchBody(query, per_dict_limit);
+            var transferred = false;
+            defer {
+                if (!transferred) {
+                    for (hits) |*h| @constCast(h).deinit(self.allocator);
+                }
+                self.allocator.free(hits);
+            }
+
+            try merged.ensureUnusedCapacity(self.allocator, hits.len);
+            transferred = true;
+
+            for (hits) |h| {
+                merged.appendAssumeCapacity(.{
+                    .word = h.word,
+                    .norm_key = h.norm_key,
+                    .dict_id = d.record.id,
+                    .dict_title = d.record.short_title,
+                    .dict_order = d.record.sort_order,
+                    .article_id = h.article_id,
+                    .snippet = h.snippet,
+                    .snippet_html = h.snippet_html,
+                    .exact = false,
+                    .kind = h.kind,
+                    .match_tier = .body,
+                    .fuzzy_dist = 0,
+                    .bm25 = h.bm25,
+                });
+            }
+        }
+
+        std.mem.sort(MergedHit, merged.items, {}, struct {
+            fn lessThan(_: void, a: MergedHit, b: MergedHit) bool {
+                if (a.bm25 != b.bm25) return a.bm25 < b.bm25;
+                if (a.dict_order != b.dict_order) return a.dict_order < b.dict_order;
+                return std.mem.order(u8, a.norm_key, b.norm_key) == .lt;
+            }
+        }.lessThan);
+
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+
+        try w.writeByte('[');
+        const count = @min(merged.items.len, eff_limit);
+        for (merged.items[0..count], 0..) |m, i| {
+            if (i > 0) try w.writeByte(',');
+            try w.writeAll("{\"word\":");
+            try text.writeJsonString(w, m.word);
+            try w.writeAll(",\"norm_key\":");
+            try text.writeJsonString(w, m.norm_key);
+            try w.writeAll(",\"dict_id\":");
+            try text.writeJsonString(w, m.dict_id);
+            try w.writeAll(",\"dict_title\":");
+            try text.writeJsonString(w, m.dict_title);
+            try w.print(",\"article_id\":{d},\"snippet\":", .{m.article_id});
+            try text.writeJsonString(w, m.snippet);
+            if (m.snippet_html) |sh| {
+                try w.writeAll(",\"snippet_html\":");
+                try text.writeJsonString(w, sh);
+            }
+            try w.writeAll(",\"exact\":false,\"match_tier\":\"body\"}");
+        }
+        try w.writeByte(']');
+        return try out.toOwnedSlice();
+    }
+
+    /// Build the `articles_fts` body index in-place for unindexed matching dictionaries
+    /// (single `dict_id` if provided, or all enabled dictionaries if `null`).
+    /// Reports aggregate progress across all target dictionaries via `progress_cb`.
+    pub fn buildFullTextIndex(
+        self: *Library,
+        dict_id_opt: ?[]const u8,
+        progress_cb: ?dict_db.ProgressCallback,
+        user_data: ?*anyopaque,
+    ) !void {
+        var targets: std.ArrayList(usize) = .empty;
+        defer targets.deinit(self.allocator);
+
+        var found_explicit = false;
+        var grand_total: u64 = 0;
+
+        for (self.dicts.items, 0..) |*d, idx| {
+            if (!matchesFilter(d, dict_id_filter_or_null(dict_id_opt))) continue;
+            found_explicit = true;
+            const already_indexed = if (d.reader) |r| r.has_body_fts else d.record.has_body_fts;
+            if (already_indexed) continue;
+            try targets.append(self.allocator, idx);
+            if (d.record.entry_count > 0) {
+                grand_total += @intCast(d.record.entry_count);
+            }
+        }
+
+        if (dict_id_opt != null and !found_explicit) {
+            return error.DictNotFound;
+        }
+        if (targets.items.len == 0) return;
+
+        var base_current: u64 = 0;
+        for (targets.items) |idx| {
+            const d = &self.dicts.items[idx];
+            const full_path = try self.resolveDictPath(d.record.path);
+            defer self.allocator.free(full_path);
+
+            const dict_id_z = try self.allocator.allocSentinel(u8, d.record.id.len, 0);
+            defer self.allocator.free(dict_id_z);
+            @memcpy(dict_id_z[0..d.record.id.len], d.record.id);
+
+            if (d.reader) |*r| {
+                r.close();
+                d.reader = null;
+            }
+            errdefer {
+                if (d.reader == null) {
+                    d.reader = dict_db.Reader.open(self.allocator, full_path) catch null;
+                    d.record.has_body_fts = if (d.reader) |r| r.has_body_fts else false;
+                }
+            }
+
+            const indexed = try dict_db.buildBodyFtsIndex(
+                self.allocator,
+                full_path,
+                dict_id_z.ptr,
+                base_current,
+                if (grand_total > 0) grand_total else null,
+                progress_cb,
+                user_data,
+            );
+            base_current += indexed;
+
+            d.reader = try dict_db.Reader.open(self.allocator, full_path);
+            d.record.has_body_fts = d.reader.?.has_body_fts;
+        }
+    }
+
+    /// Drop the `articles_fts` body index for `dict_id` and reclaim disk space.
+    pub fn dropFullTextIndex(self: *Library, dict_id: []const u8) !void {
+        for (self.dicts.items) |*d| {
+            if (!std.mem.eql(u8, d.record.id, dict_id)) continue;
+            const full_path = try self.resolveDictPath(d.record.path);
+            defer self.allocator.free(full_path);
+
+            if (d.reader) |*r| {
+                r.close();
+                d.reader = null;
+            }
+            errdefer {
+                if (d.reader == null) {
+                    d.reader = dict_db.Reader.open(self.allocator, full_path) catch null;
+                    d.record.has_body_fts = if (d.reader) |r| r.has_body_fts else false;
+                }
+            }
+
+            try dict_db.dropBodyFtsIndex(self.allocator, full_path);
+            d.reader = try dict_db.Reader.open(self.allocator, full_path);
+            d.record.has_body_fts = d.reader.?.has_body_fts;
+            return;
+        }
+        return error.DictNotFound;
+    }
+
+    fn dict_id_filter_or_null(dict_id_opt: ?[]const u8) ?[]const u8 {
+        if (dict_id_opt) |id| {
+            if (id.len > 0) return id;
+        }
+        return null;
     }
 
     const LoadedSection = struct {
@@ -1602,12 +1804,13 @@ fn writeDictRecordJson(w: *std.Io.Writer, rec: *const DictRecord) !void {
     try text.writeJsonString(w, rec.description);
     try w.writeAll(",\"source_format\":");
     try text.writeJsonString(w, rec.source_format);
-    try w.print(",\"enabled\":{s},\"sort_order\":{d},\"css_mode\":{d},\"entry_count\":{d},\"added_at\":{d}}}", .{
+    try w.print(",\"enabled\":{s},\"sort_order\":{d},\"css_mode\":{d},\"entry_count\":{d},\"added_at\":{d},\"has_body_fts\":{s}}}", .{
         if (rec.enabled) "true" else "false",
         rec.sort_order,
         @intFromEnum(rec.css_mode),
         rec.entry_count,
         rec.added_at,
+        if (rec.has_body_fts) "true" else "false",
     });
 }
 
@@ -2115,4 +2318,119 @@ test "Library morphology search ranking, lookup fallback, also_lemmas footer, an
         try std.testing.expectEqualStrings("gehen", parsed.value.entries[0].headword);
         try std.testing.expectEqualStrings("gegangen", parsed.value.entries[0].lemma_for.?);
     }
+}
+
+test "Library buildFullTextIndex, searchFullTextJson, multi-dict BM25 merge, and dropFullTextIndex" {
+    const gpa = std.testing.allocator;
+    const base_dir = "/tmp/thedict_lib_fulltext_test";
+    const d1_path = base_dir ++ "/dict1.thedict";
+    const d2_path = base_dir ++ "/dict2.thedict";
+    defer {
+        fs_util.removeFile(gpa, d1_path);
+        fs_util.removeFile(gpa, d2_path);
+        fs_util.removeFile(gpa, base_dir ++ "/library.db");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-wal");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-shm");
+        fs_util.removeDir(gpa, base_dir ++ "/dicts");
+        fs_util.removeDir(gpa, base_dir);
+    }
+
+    try fs_util.mkdirAll(gpa, base_dir);
+
+    {
+        var w = try dict_db.Writer.create(gpa, d1_path);
+        defer w.deinit();
+        const a1 = try w.addArticle("<p>A celestial body orbiting a star, such as Mars or Venus.</p>", "planet");
+        try w.addHeadword("planet", a1, .primary);
+        const a2 = try w.addArticle("<p>A dense forest in a tropical region.</p>", "jungle");
+        try w.addHeadword("jungle", a2, .primary);
+        try w.finish("astro", "Astronomy Dict", "Astro", "", "native");
+    }
+
+    {
+        var w = try dict_db.Writer.create(gpa, d2_path);
+        defer w.deinit();
+        const a1 = try w.addArticle("<p>Orbiting orbiting orbiting a star in a stable elliptical orbit.</p>", "satellite");
+        try w.addHeadword("satellite", a1, .primary);
+        try w.finish("space", "Space Dict", "Space", "", "native");
+    }
+
+    const lib = try Library.open(gpa, base_dir);
+    defer lib.close();
+
+    const j1 = try lib.attachDictJson(d1_path);
+    gpa.free(j1);
+    const j2 = try lib.attachDictJson(d2_path);
+    gpa.free(j2);
+
+    // Before building index, listDictionaries reports has_body_fts=false and fulltext search returns []
+    const list_before = try lib.listDictionariesJson();
+    defer gpa.free(list_before);
+    try std.testing.expect(std.mem.indexOf(u8, list_before, "\"has_body_fts\":false") != null);
+
+    const empty_ft = try lib.searchFullTextJson("orbiting", null, 10);
+    defer gpa.free(empty_ft);
+    try std.testing.expectEqualStrings("[]", empty_ft);
+
+    // Build index across all enabled dictionaries with aggregate progress callback
+    const Prog = struct {
+        max_cur: u64 = 0,
+        last_total: u64 = 0,
+    };
+    var prog = Prog{};
+    const cb = struct {
+        fn onProg(cur: u64, tot: u64, _: [*:0]const u8, ud: ?*anyopaque) callconv(.c) void {
+            const p: *Prog = @ptrCast(@alignCast(ud.?));
+            if (cur > p.max_cur) p.max_cur = cur;
+            p.last_total = tot;
+        }
+    }.onProg;
+
+    try lib.buildFullTextIndex(null, cb, &prog);
+    try std.testing.expectEqual(@as(u64, 3), prog.max_cur);
+    try std.testing.expectEqual(@as(u64, 3), prog.last_total);
+
+    const list_after = try lib.listDictionariesJson();
+    defer gpa.free(list_after);
+    try std.testing.expect(std.mem.indexOf(u8, list_after, "\"has_body_fts\":false") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_after, "\"has_body_fts\":true") != null);
+
+    const FtHit = struct {
+        word: []const u8,
+        dict_id: []const u8,
+        snippet: []const u8,
+        snippet_html: []const u8,
+        exact: bool,
+        match_tier: []const u8,
+    };
+
+    // Multi-dict full-text search for "orbiting" finds both "satellite" and "planet"
+    const ft_json = try lib.searchFullTextJson("orbiting", null, 10);
+    defer gpa.free(ft_json);
+    const parsed = try std.json.parseFromSlice([]FtHit, gpa, ft_json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(@as(usize, 2), parsed.value.len);
+    for (parsed.value) |h| {
+        try std.testing.expect(!h.exact);
+        try std.testing.expectEqualStrings("body", h.match_tier);
+        try std.testing.expect(std.mem.indexOf(u8, h.snippet_html, "<mark>") != null);
+    }
+
+    // Filter to single dict "astro"
+    const astro_json = try lib.searchFullTextJson("orbiting", "astro", 10);
+    defer gpa.free(astro_json);
+    const parsed_astro = try std.json.parseFromSlice([]FtHit, gpa, astro_json, .{ .ignore_unknown_fields = true });
+    defer parsed_astro.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed_astro.value.len);
+    try std.testing.expectEqualStrings("planet", parsed_astro.value[0].word);
+
+    // Drop index on "astro" and verify only "space" remains indexed
+    try lib.dropFullTextIndex("astro");
+    const after_drop = try lib.searchFullTextJson("orbiting", null, 10);
+    defer gpa.free(after_drop);
+    const parsed_drop = try std.json.parseFromSlice([]FtHit, gpa, after_drop, .{ .ignore_unknown_fields = true });
+    defer parsed_drop.deinit();
+    try std.testing.expectEqual(@as(usize, 1), parsed_drop.value.len);
+    try std.testing.expectEqualStrings("satellite", parsed_drop.value[0].word);
 }

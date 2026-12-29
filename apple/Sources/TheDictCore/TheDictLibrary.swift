@@ -247,6 +247,65 @@ public actor TheDictLibrary {
         return try decode([SearchHit].self, from: json)
     }
 
+    public func searchFullText(query: String, dictId: String? = nil, limit: UInt32 = 40) throws -> [SearchHit] {
+        let h = handle
+        let json = try query.withCString { q in
+            try Self.withOptionalCString(dictId) { filter in
+                try Self.callString { err in
+                    thedict_search_fulltext(h, q, filter, limit, &err)
+                }
+            }
+        }
+        return try decode([SearchHit].self, from: json)
+    }
+
+    private final class ProgressBox: @unchecked Sendable {
+        let handler: @Sendable (FullTextIndexingProgress) -> Void
+        init(_ handler: @escaping @Sendable (FullTextIndexingProgress) -> Void) {
+            self.handler = handler
+        }
+    }
+
+    public func buildFullTextIndex(
+        dictId: String? = nil,
+        onProgress: (@Sendable (FullTextIndexingProgress) -> Void)? = nil
+    ) throws {
+        let h = handle
+        if let onProgress {
+            let box = ProgressBox(onProgress)
+            let unmanaged = Unmanaged.passRetained(box)
+            defer { unmanaged.release() }
+
+            let cCallback: TheDictProgressCallback = { current, total, cDictId, userData in
+                guard let userData else { return }
+                let target = Unmanaged<ProgressBox>.fromOpaque(userData).takeUnretainedValue()
+                let id = cDictId.map { String(cString: $0) } ?? ""
+                target.handler(FullTextIndexingProgress(current: current, total: total, dictId: id))
+            }
+
+            try Self.withOptionalCString(dictId) { filter in
+                try Self.callStatus { err in
+                    thedict_build_fulltext_index(h, filter, cCallback, unmanaged.toOpaque(), &err)
+                }
+            }
+        } else {
+            try Self.withOptionalCString(dictId) { filter in
+                try Self.callStatus { err in
+                    thedict_build_fulltext_index(h, filter, nil, nil, &err)
+                }
+            }
+        }
+    }
+
+    public func dropFullTextIndex(dictId: String) throws {
+        let h = handle
+        try dictId.withCString { id in
+            try Self.callStatus { err in
+                thedict_drop_fulltext_index(h, id, &err)
+            }
+        }
+    }
+
     public func lookup(
         query: String,
         dictId: String? = nil,

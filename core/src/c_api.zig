@@ -434,6 +434,67 @@ export fn thedict_search_ex(
     return dupCString(json);
 }
 
+export fn thedict_search_fulltext(
+    lib: ?*TheDictLibrary,
+    query: ?[*:0]const u8,
+    dict_id_filter: ?[*:0]const u8,
+    limit: u32,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const q = optSpan(query) orelse "";
+    const json = l.searchFullTextJson(q, optSpan(dict_id_filter), limit) catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer c_allocator.free(json);
+    return dupCString(json);
+}
+
+export fn thedict_build_fulltext_index(
+    lib: ?*TheDictLibrary,
+    dict_id: ?[*:0]const u8,
+    progress_cb: ?td.dict_db.ProgressCallback,
+    user_data: ?*anyopaque,
+    err_out: ?*?[*:0]u8,
+) i32 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    l.buildFullTextIndex(optSpan(dict_id), progress_cb, user_data) catch |err| {
+        setErr(err_out, err);
+        return -1;
+    };
+    return 0;
+}
+
+export fn thedict_drop_fulltext_index(
+    lib: ?*TheDictLibrary,
+    dict_id: ?[*:0]const u8,
+    err_out: ?*?[*:0]u8,
+) i32 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    const id = optSpan(dict_id) orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    l.dropFullTextIndex(id) catch |err| {
+        setErr(err_out, err);
+        return -1;
+    };
+    return 0;
+}
+
 export fn thedict_lookup_html(
     lib: ?*TheDictLibrary,
     query: ?[*:0]const u8,
@@ -755,6 +816,23 @@ test "C ABI thedict_import_dsl" {
     defer thedict_free_string(imp);
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(imp.?), "C ABI Lingvo DSL") != null);
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(imp.?), "\"source_format\":\"dsl\"") != null);
+
+    // Full-text index build + search + drop via C ABI
+    const build_rc = thedict_build_fulltext_index(lib, null, null, null, &err);
+    try std.testing.expectEqual(@as(i32, 0), build_rc);
+    try std.testing.expect(err == null);
+
+    const ft = thedict_search_fulltext(lib, "привіт", null, 10, &err);
+    try std.testing.expect(err == null and ft != null);
+    defer thedict_free_string(ft);
+    const ft_str = std.mem.span(ft.?);
+    try std.testing.expect(std.mem.indexOf(u8, ft_str, "\"word\":\"hello\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ft_str, "<mark>привіт</mark>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ft_str, "\"match_tier\":\"body\"") != null);
+
+    const drop_rc = thedict_drop_fulltext_index(lib, "sample", &err);
+    try std.testing.expectEqual(@as(i32, 0), drop_rc);
+    try std.testing.expect(err == null);
 }
 
 test "C ABI morphology lemma packs and *_ex extra_lemmas" {

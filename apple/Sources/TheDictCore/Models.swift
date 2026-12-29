@@ -64,6 +64,48 @@ public struct DictionaryInfo: Codable, Identifiable, Hashable, Sendable {
     public var cssMode: Int32
     public let entryCount: Int64
     public let addedAt: Int64
+    public var hasBodyFts: Bool
+
+    public init(
+        id: String,
+        title: String,
+        shortTitle: String,
+        description: String,
+        sourceFormat: String,
+        enabled: Bool,
+        sortOrder: Int32,
+        cssMode: Int32,
+        entryCount: Int64,
+        addedAt: Int64,
+        hasBodyFts: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.shortTitle = shortTitle
+        self.description = description
+        self.sourceFormat = sourceFormat
+        self.enabled = enabled
+        self.sortOrder = sortOrder
+        self.cssMode = cssMode
+        self.entryCount = entryCount
+        self.addedAt = addedAt
+        self.hasBodyFts = hasBodyFts
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        shortTitle = try container.decode(String.self, forKey: .shortTitle)
+        description = try container.decode(String.self, forKey: .description)
+        sourceFormat = try container.decode(String.self, forKey: .sourceFormat)
+        enabled = try container.decode(Bool.self, forKey: .enabled)
+        sortOrder = try container.decode(Int32.self, forKey: .sortOrder)
+        cssMode = try container.decode(Int32.self, forKey: .cssMode)
+        entryCount = try container.decode(Int64.self, forKey: .entryCount)
+        addedAt = try container.decode(Int64.self, forKey: .addedAt)
+        hasBodyFts = try container.decodeIfPresent(Bool.self, forKey: .hasBodyFts) ?? false
+    }
 
     public var sourceFormatLabel: String {
         switch sourceFormat.lowercased() {
@@ -85,6 +127,40 @@ public struct DictionaryInfo: Codable, Identifiable, Hashable, Sendable {
         case cssMode = "css_mode"
         case entryCount = "entry_count"
         case addedAt = "added_at"
+        case hasBodyFts = "has_body_fts"
+    }
+}
+
+public enum SearchMode: String, CaseIterable, Sendable {
+    case headwords
+    case fullText
+
+    public var label: String {
+        switch self {
+        case .headwords: return "Headwords"
+        case .fullText: return "Full Text"
+        }
+    }
+}
+
+public struct FullTextIndexingProgress: Sendable, Equatable {
+    public let current: UInt64
+    public let total: UInt64
+    public let dictId: String
+
+    public init(current: UInt64, total: UInt64, dictId: String) {
+        self.current = current
+        self.total = total
+        self.dictId = dictId
+    }
+
+    public var fraction: Double {
+        guard total > 0 else { return 0.0 }
+        return min(1.0, max(0.0, Double(current) / Double(total)))
+    }
+
+    public var percent: Int {
+        Int((fraction * 100.0).rounded())
     }
 }
 
@@ -113,10 +189,37 @@ public struct SearchHit: Codable, Identifiable, Hashable, Sendable {
     public let dictTitle: String
     public let articleId: Int64
     public let snippet: String
+    public let snippetHtml: String?
     public let exact: Bool
     public let lemmaFor: String?
+    public let matchTier: String?
 
     public var id: String { "\(dictId):\(articleId):\(word)" }
+    public var isBodyMatch: Bool { matchTier == "body" }
+
+    public init(
+        word: String,
+        normKey: String,
+        dictId: String,
+        dictTitle: String,
+        articleId: Int64,
+        snippet: String,
+        snippetHtml: String? = nil,
+        exact: Bool,
+        lemmaFor: String? = nil,
+        matchTier: String? = nil
+    ) {
+        self.word = word
+        self.normKey = normKey
+        self.dictId = dictId
+        self.dictTitle = dictTitle
+        self.articleId = articleId
+        self.snippet = snippet
+        self.snippetHtml = snippetHtml
+        self.exact = exact
+        self.lemmaFor = lemmaFor
+        self.matchTier = matchTier
+    }
 
     enum CodingKeys: String, CodingKey {
         case word, snippet, exact
@@ -125,6 +228,8 @@ public struct SearchHit: Codable, Identifiable, Hashable, Sendable {
         case dictTitle = "dict_title"
         case articleId = "article_id"
         case lemmaFor = "lemma_for"
+        case snippetHtml = "snippet_html"
+        case matchTier = "match_tier"
     }
 }
 
