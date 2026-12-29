@@ -36,6 +36,18 @@ pub const DictRecord = struct {
     }
 };
 
+pub const HistorySort = enum(i32) {
+    recent = 0,
+    most_looked_up = 1,
+
+    pub fn fromInt(v: i32) HistorySort {
+        return switch (v) {
+            1 => .most_looked_up,
+            else => .recent,
+        };
+    }
+};
+
 pub const GroupRecord = struct {
     id: []u8,
     name: []u8,
@@ -170,11 +182,13 @@ pub const Library = struct {
             \\    id            TEXT PRIMARY KEY,
             \\    name          TEXT NOT NULL,
             \\    icon          TEXT NOT NULL DEFAULT '',
-            \\    sort_order    INTEGER NOT NULL DEFAULT 0
+            \\    sort_order    INTEGER NOT NULL DEFAULT 0,
+            \\    updated_at    INTEGER NOT NULL DEFAULT 0,
+            \\    deleted_at    INTEGER NOT NULL DEFAULT 0
             \\);
             \\CREATE TABLE IF NOT EXISTS group_dictionaries (
             \\    group_id      TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
-            \\    dict_id       TEXT NOT NULL REFERENCES dictionaries(id) ON DELETE CASCADE,
+            \\    dict_id       TEXT NOT NULL,
             \\    sort_order    INTEGER NOT NULL DEFAULT 0,
             \\    PRIMARY KEY (group_id, dict_id)
             \\);
@@ -184,7 +198,9 @@ pub const Library = struct {
             \\    word          TEXT NOT NULL,
             \\    norm_key      TEXT NOT NULL UNIQUE,
             \\    dict_id       TEXT NOT NULL DEFAULT '',
-            \\    looked_up_at  INTEGER NOT NULL
+            \\    looked_up_at  INTEGER NOT NULL,
+            \\    lookup_count  INTEGER NOT NULL DEFAULT 1,
+            \\    deleted_at    INTEGER NOT NULL DEFAULT 0
             \\);
             \\CREATE INDEX IF NOT EXISTS idx_history_time ON history(looked_up_at DESC);
             \\CREATE TABLE IF NOT EXISTS bookmarks (
@@ -193,11 +209,17 @@ pub const Library = struct {
             \\    norm_key      TEXT NOT NULL,
             \\    dict_id       TEXT NOT NULL DEFAULT '',
             \\    snippet       TEXT NOT NULL DEFAULT '',
+            \\    note          TEXT NOT NULL DEFAULT '',
+            \\    collection    TEXT NOT NULL DEFAULT '',
             \\    created_at    INTEGER NOT NULL,
+            \\    updated_at    INTEGER NOT NULL DEFAULT 0,
+            \\    deleted_at    INTEGER NOT NULL DEFAULT 0,
             \\    UNIQUE(norm_key, dict_id)
             \\);
             \\CREATE INDEX IF NOT EXISTS idx_bookmarks_time ON bookmarks(created_at DESC);
         );
+
+        try migrateLibrarySchema(&db);
 
         lib.* = .{
             .allocator = allocator,
@@ -509,6 +531,11 @@ pub const Library = struct {
         }
 
         // Close open handle before deleting file
+        var del_gd = try self.db.prepare("DELETE FROM group_dictionaries WHERE dict_id = ?1;");
+        defer del_gd.deinit();
+        try del_gd.bindText(1, dict_id);
+        try del_gd.execStep();
+
         var stmt = try self.db.prepare("DELETE FROM dictionaries WHERE id = ?1;");
         defer stmt.deinit();
         try stmt.bindText(1, dict_id);
@@ -788,7 +815,7 @@ pub const Library = struct {
         self.groups.clearRetainingCapacity();
 
         var g_stmt = try self.db.prepare(
-            "SELECT id, name, icon, sort_order FROM groups ORDER BY sort_order ASC, rowid ASC;",
+            "SELECT id, name, icon, sort_order FROM groups WHERE deleted_at = 0 ORDER BY sort_order ASC, rowid ASC;",
         );
         defer g_stmt.deinit();
 
@@ -912,25 +939,36 @@ pub const Library = struct {
             }
         }
 
+        const now = fs_util.unixTimestamp();
+
         try self.db.exec("BEGIN TRANSACTION;");
         errdefer self.db.exec("ROLLBACK;") catch {};
 
         if (exists) {
-            var upd = try self.db.prepare("UPDATE groups SET name = ?1, icon = ?2 WHERE id = ?3;");
+            var upd = try self.db.prepare("UPDATE groups SET name = ?1, icon = ?2, updated_at = ?3, deleted_at = 0 WHERE id = ?4;");
             defer upd.deinit();
             try upd.bindText(1, trimmed_name);
             try upd.bindText(2, icon);
-            try upd.bindText(3, group_id);
+            try upd.bindInt64(3, now);
+            try upd.bindText(4, group_id);
             try upd.execStep();
         } else {
             var ins = try self.db.prepare(
-                "INSERT INTO groups (id, name, icon, sort_order) VALUES (?1, ?2, ?3, ?4);",
+                \\INSERT INTO groups (id, name, icon, sort_order, updated_at, deleted_at)
+                \\VALUES (?1, ?2, ?3, ?4, ?5, 0)
+                \\ON CONFLICT(id) DO UPDATE SET
+                \\  name = excluded.name,
+                \\  icon = excluded.icon,
+                \\  sort_order = excluded.sort_order,
+                \\  updated_at = excluded.updated_at,
+                \\  deleted_at = 0;
             );
             defer ins.deinit();
             try ins.bindText(1, group_id);
             try ins.bindText(2, trimmed_name);
             try ins.bindText(3, icon);
             try ins.bindInt(4, self.nextGroupSortOrder());
+            try ins.bindInt64(5, now);
             try ins.execStep();
         }
 
@@ -972,23 +1010,40 @@ pub const Library = struct {
     }
 
     pub fn deleteGroup(self: *Library, group_id: []const u8) !void {
-        var stmt = try self.db.prepare("DELETE FROM groups WHERE id = ?1;");
-        defer stmt.deinit();
-        try stmt.bindText(1, group_id);
-        try stmt.execStep();
+        const now = fs_util.unixTimestamp();
+        try self.db.exec("BEGIN TRANSACTION;");
+        errdefer self.db.exec("ROLLBACK;") catch {};
+
+        {
+            var del = try self.db.prepare("DELETE FROM group_dictionaries WHERE group_id = ?1;");
+            defer del.deinit();
+            try del.bindText(1, group_id);
+            try del.execStep();
+        }
+        {
+            var stmt = try self.db.prepare("UPDATE groups SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2;");
+            defer stmt.deinit();
+            try stmt.bindInt64(1, now);
+            try stmt.bindText(2, group_id);
+            try stmt.execStep();
+        }
+
+        try self.db.exec("COMMIT;");
         try self.reloadGroups();
     }
 
     pub fn setGroupOrder(self: *Library, ids: []const []const u8) !void {
+        const now = fs_util.unixTimestamp();
         try self.db.exec("BEGIN TRANSACTION;");
         errdefer self.db.exec("ROLLBACK;") catch {};
 
-        var stmt = try self.db.prepare("UPDATE groups SET sort_order = ?1 WHERE id = ?2;");
+        var stmt = try self.db.prepare("UPDATE groups SET sort_order = ?1, updated_at = ?2 WHERE id = ?3 AND deleted_at = 0;");
         defer stmt.deinit();
         for (ids, 0..) |id, idx| {
             stmt.reset();
             try stmt.bindInt(1, @intCast(idx));
-            try stmt.bindText(2, id);
+            try stmt.bindInt64(2, now);
+            try stmt.bindText(3, id);
             try stmt.execStep();
         }
         try self.db.exec("COMMIT;");
@@ -1939,12 +1994,14 @@ pub const Library = struct {
         defer self.allocator.free(norm);
 
         var stmt = try self.db.prepare(
-            \\INSERT INTO history (word, norm_key, dict_id, looked_up_at)
-            \\VALUES (?1, ?2, ?3, ?4)
+            \\INSERT INTO history (word, norm_key, dict_id, looked_up_at, lookup_count, deleted_at)
+            \\VALUES (?1, ?2, ?3, ?4, 1, 0)
             \\ON CONFLICT(norm_key) DO UPDATE SET
             \\  word = excluded.word,
             \\  dict_id = excluded.dict_id,
-            \\  looked_up_at = excluded.looked_up_at;
+            \\  looked_up_at = excluded.looked_up_at,
+            \\  lookup_count = CASE WHEN history.deleted_at > 0 THEN 1 ELSE history.lookup_count + 1 END,
+            \\  deleted_at = 0;
         );
         defer stmt.deinit();
         try stmt.bindText(1, trimmed);
@@ -1955,12 +2012,20 @@ pub const Library = struct {
     }
 
     pub fn listHistoryJson(self: *Library, limit: u32) ![]u8 {
+        return try self.listHistoryExJson(.recent, 0, limit);
+    }
+
+    pub fn listHistoryExJson(self: *Library, sort_mode: HistorySort, min_count: u32, limit: u32) ![]u8 {
         const eff_limit: i32 = @intCast(if (limit == 0) 50 else @min(limit, 500));
-        var stmt = try self.db.prepare(
-            "SELECT word, norm_key, dict_id, looked_up_at FROM history ORDER BY looked_up_at DESC LIMIT ?1;",
-        );
+        const eff_min: i64 = @intCast(min_count);
+        const sql = switch (sort_mode) {
+            .recent => "SELECT word, norm_key, dict_id, looked_up_at, lookup_count FROM history WHERE deleted_at = 0 AND lookup_count >= ?1 ORDER BY looked_up_at DESC LIMIT ?2;",
+            .most_looked_up => "SELECT word, norm_key, dict_id, looked_up_at, lookup_count FROM history WHERE deleted_at = 0 AND lookup_count >= ?1 ORDER BY lookup_count DESC, looked_up_at DESC LIMIT ?2;",
+        };
+        var stmt = try self.db.prepare(sql);
         defer stmt.deinit();
-        try stmt.bindInt(1, eff_limit);
+        try stmt.bindInt64(1, eff_min);
+        try stmt.bindInt(2, eff_limit);
 
         var out: std.Io.Writer.Allocating = .init(self.allocator);
         errdefer out.deinit();
@@ -1976,19 +2041,41 @@ pub const Library = struct {
             try text.writeJsonString(w, stmt.columnText(1));
             try w.writeAll(",\"dict_id\":");
             try text.writeJsonString(w, stmt.columnText(2));
-            try w.print(",\"looked_up_at\":{d}}}", .{stmt.columnInt64(3)});
+            try w.print(",\"looked_up_at\":{d},\"lookup_count\":{d}}}", .{
+                stmt.columnInt64(3),
+                stmt.columnInt64(4),
+            });
         }
         try w.writeByte(']');
         return try out.toOwnedSlice();
     }
 
+    pub fn deleteHistoryItem(self: *Library, norm_key: []const u8) !void {
+        const trimmed = std.mem.trim(u8, norm_key, " \t\r\n");
+        if (trimmed.len == 0) return;
+        const norm = try text.normalizeKey(self.allocator, trimmed);
+        defer self.allocator.free(norm);
+
+        var stmt = try self.db.prepare(
+            "UPDATE history SET deleted_at = ?1 WHERE (norm_key = ?2 OR norm_key = ?3) AND deleted_at = 0;",
+        );
+        defer stmt.deinit();
+        try stmt.bindInt64(1, fs_util.unixTimestamp());
+        try stmt.bindText(2, trimmed);
+        try stmt.bindText(3, norm);
+        try stmt.execStep();
+    }
+
     pub fn clearHistory(self: *Library) !void {
-        try self.db.exec("DELETE FROM history;");
+        var stmt = try self.db.prepare("UPDATE history SET deleted_at = ?1 WHERE deleted_at = 0;");
+        defer stmt.deinit();
+        try stmt.bindInt64(1, fs_util.unixTimestamp());
+        try stmt.execStep();
     }
 
     fn isBookmarked(self: *Library, norm_key: []const u8, dict_id: []const u8) !bool {
         var stmt = try self.db.prepare(
-            "SELECT 1 FROM bookmarks WHERE norm_key = ?1 AND (dict_id = ?2 OR dict_id = '') LIMIT 1;",
+            "SELECT 1 FROM bookmarks WHERE norm_key = ?1 AND (dict_id = ?2 OR dict_id = '') AND deleted_at = 0 LIMIT 1;",
         );
         defer stmt.deinit();
         try stmt.bindText(1, norm_key);
@@ -2007,36 +2094,98 @@ pub const Library = struct {
         if (trimmed.len == 0) return false;
         const norm = try text.normalizeKey(self.allocator, trimmed);
         defer self.allocator.free(norm);
+        const now = fs_util.unixTimestamp();
 
         var del = try self.db.prepare(
-            "DELETE FROM bookmarks WHERE norm_key = ?1 AND dict_id = ?2;",
+            "UPDATE bookmarks SET deleted_at = ?1, updated_at = ?1 WHERE norm_key = ?2 AND dict_id = ?3 AND deleted_at = 0;",
         );
         defer del.deinit();
-        try del.bindText(1, norm);
-        try del.bindText(2, dict_id);
+        try del.bindInt64(1, now);
+        try del.bindText(2, norm);
+        try del.bindText(3, dict_id);
         try del.execStep();
         if (self.db.changes() > 0) return false;
 
         var ins = try self.db.prepare(
-            "INSERT INTO bookmarks (word, norm_key, dict_id, snippet, created_at) VALUES (?1, ?2, ?3, ?4, ?5);",
+            \\INSERT INTO bookmarks (word, norm_key, dict_id, snippet, note, collection, created_at, updated_at, deleted_at)
+            \\VALUES (?1, ?2, ?3, ?4, '', '', ?5, ?5, 0)
+            \\ON CONFLICT(norm_key, dict_id) DO UPDATE SET
+            \\  word = excluded.word,
+            \\  snippet = CASE WHEN excluded.snippet != '' THEN excluded.snippet ELSE bookmarks.snippet END,
+            \\  created_at = excluded.created_at,
+            \\  updated_at = excluded.updated_at,
+            \\  deleted_at = 0;
         );
         defer ins.deinit();
         try ins.bindText(1, trimmed);
         try ins.bindText(2, norm);
         try ins.bindText(3, dict_id);
         try ins.bindText(4, snippet);
-        try ins.bindInt64(5, fs_util.unixTimestamp());
+        try ins.bindInt64(5, now);
         try ins.execStep();
         return true;
     }
 
-    pub fn listBookmarksJson(self: *Library, limit: u32) ![]u8 {
-        const eff_limit: i32 = @intCast(if (limit == 0) 200 else @min(limit, 1000));
+    pub fn saveBookmark(
+        self: *Library,
+        word: []const u8,
+        dict_id: []const u8,
+        snippet: []const u8,
+        note: []const u8,
+        collection: []const u8,
+    ) !void {
+        const trimmed = std.mem.trim(u8, word, " \t\r\n");
+        if (trimmed.len == 0) return error.InvalidArgument;
+        const norm = try text.normalizeKey(self.allocator, trimmed);
+        defer self.allocator.free(norm);
+        const trimmed_col = std.mem.trim(u8, collection, " \t\r\n");
+        const now = fs_util.unixTimestamp();
+
         var stmt = try self.db.prepare(
-            "SELECT word, norm_key, dict_id, snippet, created_at FROM bookmarks ORDER BY created_at DESC LIMIT ?1;",
+            \\INSERT INTO bookmarks (word, norm_key, dict_id, snippet, note, collection, created_at, updated_at, deleted_at)
+            \\VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, 0)
+            \\ON CONFLICT(norm_key, dict_id) DO UPDATE SET
+            \\  word = excluded.word,
+            \\  snippet = CASE WHEN excluded.snippet != '' THEN excluded.snippet ELSE bookmarks.snippet END,
+            \\  note = excluded.note,
+            \\  collection = excluded.collection,
+            \\  created_at = CASE WHEN bookmarks.deleted_at > 0 OR bookmarks.created_at <= 0 THEN excluded.created_at ELSE bookmarks.created_at END,
+            \\  updated_at = excluded.updated_at,
+            \\  deleted_at = 0;
         );
         defer stmt.deinit();
-        try stmt.bindInt(1, eff_limit);
+        try stmt.bindText(1, trimmed);
+        try stmt.bindText(2, norm);
+        try stmt.bindText(3, dict_id);
+        try stmt.bindText(4, snippet);
+        try stmt.bindText(5, note);
+        try stmt.bindText(6, trimmed_col);
+        try stmt.bindInt64(7, now);
+        try stmt.execStep();
+    }
+
+    pub fn listBookmarksJson(self: *Library, limit: u32) ![]u8 {
+        return try self.listBookmarksExJson(null, limit);
+    }
+
+    pub fn listBookmarksExJson(self: *Library, collection_filter: ?[]const u8, limit: u32) ![]u8 {
+        const eff_limit: i32 = @intCast(if (limit == 0) 200 else @min(limit, 1000));
+        var stmt = if (collection_filter != null)
+            try self.db.prepare(
+                "SELECT word, norm_key, dict_id, snippet, note, collection, created_at, updated_at FROM bookmarks WHERE deleted_at = 0 AND collection = ?1 ORDER BY created_at DESC LIMIT ?2;",
+            )
+        else
+            try self.db.prepare(
+                "SELECT word, norm_key, dict_id, snippet, note, collection, created_at, updated_at FROM bookmarks WHERE deleted_at = 0 ORDER BY created_at DESC LIMIT ?1;",
+            );
+        defer stmt.deinit();
+
+        if (collection_filter) |cf| {
+            try stmt.bindText(1, cf);
+            try stmt.bindInt(2, eff_limit);
+        } else {
+            try stmt.bindInt(1, eff_limit);
+        }
 
         var out: std.Io.Writer.Allocating = .init(self.allocator);
         errdefer out.deinit();
@@ -2054,10 +2203,468 @@ pub const Library = struct {
             try text.writeJsonString(w, stmt.columnText(2));
             try w.writeAll(",\"snippet\":");
             try text.writeJsonString(w, stmt.columnText(3));
-            try w.print(",\"created_at\":{d}}}", .{stmt.columnInt64(4)});
+            try w.writeAll(",\"note\":");
+            try text.writeJsonString(w, stmt.columnText(4));
+            try w.writeAll(",\"collection\":");
+            try text.writeJsonString(w, stmt.columnText(5));
+            try w.print(",\"created_at\":{d},\"updated_at\":{d}}}", .{
+                stmt.columnInt64(6),
+                stmt.columnInt64(7),
+            });
         }
         try w.writeByte(']');
         return try out.toOwnedSlice();
+    }
+
+    pub fn listBookmarkCollectionsJson(self: *Library) ![]u8 {
+        var stmt = try self.db.prepare(
+            "SELECT collection, COUNT(*) FROM bookmarks WHERE deleted_at = 0 AND collection != '' GROUP BY collection ORDER BY collection COLLATE NOCASE ASC;",
+        );
+        defer stmt.deinit();
+
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+
+        try w.writeByte('[');
+        var idx: usize = 0;
+        while (try stmt.step()) : (idx += 1) {
+            if (idx > 0) try w.writeByte(',');
+            try w.writeAll("{\"name\":");
+            try text.writeJsonString(w, stmt.columnText(0));
+            try w.print(",\"count\":{d}}}", .{stmt.columnInt64(1)});
+        }
+        try w.writeByte(']');
+        return try out.toOwnedSlice();
+    }
+
+    // --- Cross-Device Sync Export & Deterministic Merge ---
+
+    pub fn exportSyncStateJson(self: *Library, since_ts: i64) ![]u8 {
+        const eff_since: i64 = if (since_ts > 0) since_ts else 0;
+        const now = fs_util.unixTimestamp();
+
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+
+        try w.print("{{\"schema_version\":1,\"exported_at\":{d},\"history\":[", .{now});
+        {
+            var stmt = try self.db.prepare(
+                "SELECT word, norm_key, dict_id, looked_up_at, lookup_count, deleted_at FROM history WHERE MAX(looked_up_at, deleted_at) >= ?1 ORDER BY norm_key ASC;",
+            );
+            defer stmt.deinit();
+            try stmt.bindInt64(1, eff_since);
+
+            var idx: usize = 0;
+            while (try stmt.step()) : (idx += 1) {
+                if (idx > 0) try w.writeByte(',');
+                try w.writeAll("{\"word\":");
+                try text.writeJsonString(w, stmt.columnText(0));
+                try w.writeAll(",\"norm_key\":");
+                try text.writeJsonString(w, stmt.columnText(1));
+                try w.writeAll(",\"dict_id\":");
+                try text.writeJsonString(w, stmt.columnText(2));
+                try w.print(",\"looked_up_at\":{d},\"lookup_count\":{d},\"deleted_at\":{d}}}", .{
+                    stmt.columnInt64(3),
+                    stmt.columnInt64(4),
+                    stmt.columnInt64(5),
+                });
+            }
+        }
+
+        try w.writeAll("],\"bookmarks\":[");
+        {
+            var stmt = try self.db.prepare(
+                "SELECT word, norm_key, dict_id, snippet, note, collection, created_at, updated_at, deleted_at FROM bookmarks WHERE MAX(created_at, updated_at, deleted_at) >= ?1 ORDER BY norm_key ASC, dict_id ASC;",
+            );
+            defer stmt.deinit();
+            try stmt.bindInt64(1, eff_since);
+
+            var idx: usize = 0;
+            while (try stmt.step()) : (idx += 1) {
+                if (idx > 0) try w.writeByte(',');
+                try w.writeAll("{\"word\":");
+                try text.writeJsonString(w, stmt.columnText(0));
+                try w.writeAll(",\"norm_key\":");
+                try text.writeJsonString(w, stmt.columnText(1));
+                try w.writeAll(",\"dict_id\":");
+                try text.writeJsonString(w, stmt.columnText(2));
+                try w.writeAll(",\"snippet\":");
+                try text.writeJsonString(w, stmt.columnText(3));
+                try w.writeAll(",\"note\":");
+                try text.writeJsonString(w, stmt.columnText(4));
+                try w.writeAll(",\"collection\":");
+                try text.writeJsonString(w, stmt.columnText(5));
+                try w.print(",\"created_at\":{d},\"updated_at\":{d},\"deleted_at\":{d}}}", .{
+                    stmt.columnInt64(6),
+                    stmt.columnInt64(7),
+                    stmt.columnInt64(8),
+                });
+            }
+        }
+
+        try w.writeAll("],\"groups\":[");
+        {
+            var g_stmt = try self.db.prepare(
+                "SELECT id, name, icon, sort_order, updated_at, deleted_at FROM groups WHERE MAX(updated_at, deleted_at) >= ?1 ORDER BY sort_order ASC, id ASC;",
+            );
+            defer g_stmt.deinit();
+            try g_stmt.bindInt64(1, eff_since);
+
+            var d_stmt = try self.db.prepare(
+                "SELECT dict_id FROM group_dictionaries WHERE group_id = ?1 ORDER BY sort_order ASC, rowid ASC;",
+            );
+            defer d_stmt.deinit();
+
+            var idx: usize = 0;
+            while (try g_stmt.step()) : (idx += 1) {
+                if (idx > 0) try w.writeByte(',');
+                const gid = g_stmt.columnText(0);
+                try w.writeAll("{\"id\":");
+                try text.writeJsonString(w, gid);
+                try w.writeAll(",\"name\":");
+                try text.writeJsonString(w, g_stmt.columnText(1));
+                try w.writeAll(",\"icon\":");
+                try text.writeJsonString(w, g_stmt.columnText(2));
+                try w.print(",\"sort_order\":{d},\"updated_at\":{d},\"deleted_at\":{d},\"dict_ids\":[", .{
+                    g_stmt.columnInt(3),
+                    g_stmt.columnInt64(4),
+                    g_stmt.columnInt64(5),
+                });
+
+                d_stmt.reset();
+                try d_stmt.bindText(1, gid);
+                var didx: usize = 0;
+                while (try d_stmt.step()) : (didx += 1) {
+                    if (didx > 0) try w.writeByte(',');
+                    try text.writeJsonString(w, d_stmt.columnText(0));
+                }
+                try w.writeAll("]}");
+            }
+        }
+
+        try w.writeAll("]}");
+        return try out.toOwnedSlice();
+    }
+
+    fn jsonFieldStr(obj: std.json.ObjectMap, key: []const u8) []const u8 {
+        const val = obj.get(key) orelse return "";
+        return switch (val) {
+            .string => |s| s,
+            else => "",
+        };
+    }
+
+    fn jsonFieldInt64(obj: std.json.ObjectMap, key: []const u8, default: i64) i64 {
+        const val = obj.get(key) orelse return default;
+        return switch (val) {
+            .integer => |n| n,
+            .number_string => |s| std.fmt.parseInt(i64, s, 10) catch default,
+            else => default,
+        };
+    }
+
+    fn jsonFieldInt32(obj: std.json.ObjectMap, key: []const u8, default: i32) i32 {
+        const v = jsonFieldInt64(obj, key, default);
+        return std.math.cast(i32, v) orelse default;
+    }
+
+    pub fn mergeSyncStateJson(self: *Library, payload_json: []const u8) ![]u8 {
+        const parsed = std.json.parseFromSlice(
+            std.json.Value,
+            self.allocator,
+            payload_json,
+            .{},
+        ) catch return error.InvalidArgument;
+        defer parsed.deinit();
+
+        const root = switch (parsed.value) {
+            .object => |obj| obj,
+            else => return error.InvalidArgument,
+        };
+
+        var history_merged: usize = 0;
+        var bookmarks_merged: usize = 0;
+        var groups_merged: usize = 0;
+
+        try self.db.exec("BEGIN TRANSACTION;");
+        errdefer self.db.exec("ROLLBACK;") catch {};
+
+        // 1. Merge history: LWW on looked_up_at, max(lookup_count), tombstone resurrection if looked_up_at > deleted_at
+        if (root.get("history")) |hist_val| {
+            if (hist_val == .array and hist_val.array.items.len > 0) {
+                var sel = try self.db.prepare(
+                    "SELECT word, dict_id, looked_up_at, lookup_count, deleted_at FROM history WHERE norm_key = ?1;",
+                );
+                defer sel.deinit();
+                var ins = try self.db.prepare(
+                    "INSERT INTO history (word, norm_key, dict_id, looked_up_at, lookup_count, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+                );
+                defer ins.deinit();
+                var upd = try self.db.prepare(
+                    "UPDATE history SET word = ?1, dict_id = ?2, looked_up_at = ?3, lookup_count = ?4, deleted_at = ?5 WHERE norm_key = ?6;",
+                );
+                defer upd.deinit();
+
+                for (hist_val.array.items) |item_val| {
+                    if (item_val != .object) continue;
+                    const obj = item_val.object;
+                    const rh_word = jsonFieldStr(obj, "word");
+                    const rh_norm_key = jsonFieldStr(obj, "norm_key");
+                    const rh_dict_id = jsonFieldStr(obj, "dict_id");
+                    const rh_looked_up_at = jsonFieldInt64(obj, "looked_up_at", 0);
+                    const rh_lookup_count = jsonFieldInt64(obj, "lookup_count", 1);
+                    const rh_deleted_at = jsonFieldInt64(obj, "deleted_at", 0);
+
+                    const norm_owned: ?[]u8 = if (rh_norm_key.len == 0 and rh_word.len > 0)
+                        try text.normalizeKey(self.allocator, rh_word)
+                    else
+                        null;
+                    defer if (norm_owned) |n| self.allocator.free(n);
+                    const norm_key = if (rh_norm_key.len > 0) rh_norm_key else (norm_owned orelse continue);
+                    if (norm_key.len == 0) continue;
+
+                    const remote_count = @max(@as(i64, 1), rh_lookup_count);
+                    const remote_deleted = if (rh_looked_up_at > rh_deleted_at) @as(i64, 0) else rh_deleted_at;
+
+                    sel.reset();
+                    try sel.bindText(1, norm_key);
+                    if (try sel.step()) {
+                        const local_word = try self.allocator.dupe(u8, sel.columnText(0));
+                        defer self.allocator.free(local_word);
+                        const local_dict = try self.allocator.dupe(u8, sel.columnText(1));
+                        defer self.allocator.free(local_dict);
+                        const local_looked_up = sel.columnInt64(2);
+                        const local_count = @max(@as(i64, 1), sel.columnInt64(3));
+                        const local_deleted = sel.columnInt64(4);
+
+                        const merged_looked_up = @max(local_looked_up, rh_looked_up_at);
+                        const max_deleted = @max(local_deleted, rh_deleted_at);
+                        const final_deleted: i64 = if (merged_looked_up > max_deleted) 0 else max_deleted;
+                        const merged_count = @max(local_count, remote_count);
+                        const use_remote = rh_looked_up_at > local_looked_up;
+                        const final_word = if (use_remote and rh_word.len > 0) rh_word else local_word;
+                        const final_dict = if (use_remote) rh_dict_id else local_dict;
+
+                        const changed = merged_looked_up != local_looked_up or
+                            final_deleted != local_deleted or
+                            merged_count != local_count or
+                            !std.mem.eql(u8, final_word, local_word) or
+                            !std.mem.eql(u8, final_dict, local_dict);
+
+                        if (changed) {
+                            upd.reset();
+                            try upd.bindText(1, final_word);
+                            try upd.bindText(2, final_dict);
+                            try upd.bindInt64(3, merged_looked_up);
+                            try upd.bindInt64(4, merged_count);
+                            try upd.bindInt64(5, final_deleted);
+                            try upd.bindText(6, norm_key);
+                            try upd.execStep();
+                            history_merged += 1;
+                        }
+                    } else {
+                        ins.reset();
+                        try ins.bindText(1, if (rh_word.len > 0) rh_word else norm_key);
+                        try ins.bindText(2, norm_key);
+                        try ins.bindText(3, rh_dict_id);
+                        try ins.bindInt64(4, rh_looked_up_at);
+                        try ins.bindInt64(5, remote_count);
+                        try ins.bindInt64(6, remote_deleted);
+                        try ins.execStep();
+                        history_merged += 1;
+                    }
+                }
+            }
+        }
+
+        // 2. Merge bookmarks: LWW on max(updated_at, created_at, deleted_at)
+        if (root.get("bookmarks")) |bm_val| {
+            if (bm_val == .array and bm_val.array.items.len > 0) {
+                var sel = try self.db.prepare(
+                    "SELECT created_at, updated_at, deleted_at, note, collection FROM bookmarks WHERE norm_key = ?1 AND dict_id = ?2;",
+                );
+                defer sel.deinit();
+                var ins = try self.db.prepare(
+                    "INSERT INTO bookmarks (word, norm_key, dict_id, snippet, note, collection, created_at, updated_at, deleted_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9);",
+                );
+                defer ins.deinit();
+                var upd = try self.db.prepare(
+                    "UPDATE bookmarks SET word = ?1, snippet = ?2, note = ?3, collection = ?4, created_at = ?5, updated_at = ?6, deleted_at = ?7 WHERE norm_key = ?8 AND dict_id = ?9;",
+                );
+                defer upd.deinit();
+
+                for (bm_val.array.items) |item_val| {
+                    if (item_val != .object) continue;
+                    const obj = item_val.object;
+                    const rb_word = jsonFieldStr(obj, "word");
+                    const rb_norm_key = jsonFieldStr(obj, "norm_key");
+                    const rb_dict_id = jsonFieldStr(obj, "dict_id");
+                    const rb_snippet = jsonFieldStr(obj, "snippet");
+                    const rb_note = jsonFieldStr(obj, "note");
+                    const rb_collection = jsonFieldStr(obj, "collection");
+                    const rb_created_at = jsonFieldInt64(obj, "created_at", 0);
+                    const rb_updated_at = jsonFieldInt64(obj, "updated_at", 0);
+                    const rb_deleted_at = jsonFieldInt64(obj, "deleted_at", 0);
+
+                    const norm_owned: ?[]u8 = if (rb_norm_key.len == 0 and rb_word.len > 0)
+                        try text.normalizeKey(self.allocator, rb_word)
+                    else
+                        null;
+                    defer if (norm_owned) |n| self.allocator.free(n);
+                    const norm_key = if (rb_norm_key.len > 0) rb_norm_key else (norm_owned orelse continue);
+                    if (norm_key.len == 0) continue;
+
+                    const remote_ver = @max(rb_updated_at, @max(rb_created_at, rb_deleted_at));
+                    const remote_col = std.mem.trim(u8, rb_collection, " \t\r\n");
+
+                    sel.reset();
+                    try sel.bindText(1, norm_key);
+                    try sel.bindText(2, rb_dict_id);
+                    if (try sel.step()) {
+                        const local_created = sel.columnInt64(0);
+                        const local_updated = sel.columnInt64(1);
+                        const local_deleted = sel.columnInt64(2);
+                        const local_note = try self.allocator.dupe(u8, sel.columnText(3));
+                        defer self.allocator.free(local_note);
+                        const local_col = try self.allocator.dupe(u8, sel.columnText(4));
+                        defer self.allocator.free(local_col);
+
+                        const local_ver = @max(local_updated, @max(local_created, local_deleted));
+                        const merged_created: i64 = if (local_created > 0 and rb_created_at > 0)
+                            @min(local_created, rb_created_at)
+                        else
+                            @max(local_created, rb_created_at);
+
+                        const remote_wins = remote_ver > local_ver or
+                            (remote_ver == local_ver and ((rb_deleted_at > local_deleted) or
+                            (rb_deleted_at == local_deleted and ((local_note.len == 0 and rb_note.len > 0) or
+                            (local_col.len == 0 and remote_col.len > 0)))));
+
+                        if (remote_wins) {
+                            upd.reset();
+                            try upd.bindText(1, if (rb_word.len > 0) rb_word else norm_key);
+                            try upd.bindText(2, rb_snippet);
+                            try upd.bindText(3, rb_note);
+                            try upd.bindText(4, remote_col);
+                            try upd.bindInt64(5, merged_created);
+                            try upd.bindInt64(6, @max(rb_updated_at, remote_ver));
+                            try upd.bindInt64(7, rb_deleted_at);
+                            try upd.bindText(8, norm_key);
+                            try upd.bindText(9, rb_dict_id);
+                            try upd.execStep();
+                            bookmarks_merged += 1;
+                        }
+                    } else {
+                        ins.reset();
+                        try ins.bindText(1, if (rb_word.len > 0) rb_word else norm_key);
+                        try ins.bindText(2, norm_key);
+                        try ins.bindText(3, rb_dict_id);
+                        try ins.bindText(4, rb_snippet);
+                        try ins.bindText(5, rb_note);
+                        try ins.bindText(6, remote_col);
+                        try ins.bindInt64(7, rb_created_at);
+                        try ins.bindInt64(8, if (rb_updated_at > 0) rb_updated_at else remote_ver);
+                        try ins.bindInt64(9, rb_deleted_at);
+                        try ins.execStep();
+                        bookmarks_merged += 1;
+                    }
+                }
+            }
+        }
+
+        // 3. Merge dictionary groups: LWW on max(updated_at, deleted_at)
+        if (root.get("groups")) |grp_val| {
+            if (grp_val == .array and grp_val.array.items.len > 0) {
+                var sel = try self.db.prepare("SELECT updated_at, deleted_at FROM groups WHERE id = ?1;");
+                defer sel.deinit();
+                var upsert = try self.db.prepare(
+                    \\INSERT INTO groups (id, name, icon, sort_order, updated_at, deleted_at)
+                    \\VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                    \\ON CONFLICT(id) DO UPDATE SET
+                    \\  name = excluded.name,
+                    \\  icon = excluded.icon,
+                    \\  sort_order = excluded.sort_order,
+                    \\  updated_at = excluded.updated_at,
+                    \\  deleted_at = excluded.deleted_at;
+                );
+                defer upsert.deinit();
+                var del_gd = try self.db.prepare("DELETE FROM group_dictionaries WHERE group_id = ?1;");
+                defer del_gd.deinit();
+                var ins_gd = try self.db.prepare(
+                    "INSERT OR IGNORE INTO group_dictionaries (group_id, dict_id, sort_order) VALUES (?1, ?2, ?3);",
+                );
+                defer ins_gd.deinit();
+
+                for (grp_val.array.items) |item_val| {
+                    if (item_val != .object) continue;
+                    const obj = item_val.object;
+                    const rg_id = jsonFieldStr(obj, "id");
+                    if (rg_id.len == 0) continue;
+                    const rg_name = jsonFieldStr(obj, "name");
+                    const rg_icon = jsonFieldStr(obj, "icon");
+                    const rg_sort_order = jsonFieldInt32(obj, "sort_order", 0);
+                    const rg_updated_at = jsonFieldInt64(obj, "updated_at", 0);
+                    const rg_deleted_at = jsonFieldInt64(obj, "deleted_at", 0);
+                    const remote_ver = @max(rg_updated_at, rg_deleted_at);
+
+                    sel.reset();
+                    try sel.bindText(1, rg_id);
+                    var apply = true;
+                    if (try sel.step()) {
+                        const local_ver = @max(sel.columnInt64(0), sel.columnInt64(1));
+                        if (remote_ver <= local_ver) {
+                            apply = false;
+                        }
+                    }
+
+                    if (apply) {
+                        upsert.reset();
+                        try upsert.bindText(1, rg_id);
+                        try upsert.bindText(2, rg_name);
+                        try upsert.bindText(3, rg_icon);
+                        try upsert.bindInt(4, rg_sort_order);
+                        try upsert.bindInt64(5, @max(rg_updated_at, remote_ver));
+                        try upsert.bindInt64(6, rg_deleted_at);
+                        try upsert.execStep();
+
+                        del_gd.reset();
+                        try del_gd.bindText(1, rg_id);
+                        try del_gd.execStep();
+
+                        if (rg_deleted_at == 0) {
+                            if (obj.get("dict_ids")) |dids_val| {
+                                if (dids_val == .array) {
+                                    var order_idx: i32 = 0;
+                                    for (dids_val.array.items) |dv| {
+                                        if (dv != .string or dv.string.len == 0) continue;
+                                        ins_gd.reset();
+                                        try ins_gd.bindText(1, rg_id);
+                                        try ins_gd.bindText(2, dv.string);
+                                        try ins_gd.bindInt(3, order_idx);
+                                        try ins_gd.execStep();
+                                        if (self.db.changes() > 0) order_idx += 1;
+                                    }
+                                }
+                            }
+                        }
+                        groups_merged += 1;
+                    }
+                }
+            }
+        }
+
+        try self.db.exec("COMMIT;");
+        if (groups_merged > 0) {
+            try self.reloadGroups();
+        }
+
+        return try std.fmt.allocPrint(
+            self.allocator,
+            "{{\"history_merged\":{d},\"bookmarks_merged\":{d},\"groups_merged\":{d}}}",
+            .{ history_merged, bookmarks_merged, groups_merged },
+        );
     }
 
     fn parseFilter(filter: ?[]const u8) FilterScope {
@@ -2115,6 +2722,84 @@ pub const Library = struct {
         return try targets.toOwnedSlice(self.allocator);
     }
 };
+
+fn hasTableColumn(db: *sqlite.Db, table: []const u8, col: []const u8) !bool {
+    var sql_buf: [128]u8 = undefined;
+    const sql = try std.fmt.bufPrint(&sql_buf, "PRAGMA table_info({s});", .{table});
+    var stmt = try db.prepare(sql);
+    defer stmt.deinit();
+    while (try stmt.step()) {
+        if (std.mem.eql(u8, stmt.columnText(1), col)) return true;
+    }
+    return false;
+}
+
+fn tableSchemaContains(db: *sqlite.Db, table: []const u8, needle: []const u8) !bool {
+    var stmt = try db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1;");
+    defer stmt.deinit();
+    try stmt.bindText(1, table);
+    if (try stmt.step()) {
+        return std.mem.indexOf(u8, stmt.columnText(0), needle) != null;
+    }
+    return false;
+}
+
+fn migrateLibrarySchema(db: *sqlite.Db) !void {
+    // 1. Smart History columns
+    if (!try hasTableColumn(db, "history", "lookup_count")) {
+        try db.exec("ALTER TABLE history ADD COLUMN lookup_count INTEGER NOT NULL DEFAULT 1;");
+    }
+    if (!try hasTableColumn(db, "history", "deleted_at")) {
+        try db.exec("ALTER TABLE history ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0;");
+    }
+    try db.exec("CREATE INDEX IF NOT EXISTS idx_history_count ON history(lookup_count DESC, looked_up_at DESC);");
+
+    // 2. Bookmarks notes, collections, and sync metadata
+    if (!try hasTableColumn(db, "bookmarks", "note")) {
+        try db.exec("ALTER TABLE bookmarks ADD COLUMN note TEXT NOT NULL DEFAULT '';");
+    }
+    if (!try hasTableColumn(db, "bookmarks", "collection")) {
+        try db.exec("ALTER TABLE bookmarks ADD COLUMN collection TEXT NOT NULL DEFAULT '';");
+    }
+    if (!try hasTableColumn(db, "bookmarks", "updated_at")) {
+        try db.exec("ALTER TABLE bookmarks ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;");
+        try db.exec("UPDATE bookmarks SET updated_at = created_at WHERE updated_at = 0;");
+    }
+    if (!try hasTableColumn(db, "bookmarks", "deleted_at")) {
+        try db.exec("ALTER TABLE bookmarks ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0;");
+    }
+    try db.exec("CREATE INDEX IF NOT EXISTS idx_bookmarks_collection ON bookmarks(collection, created_at DESC);");
+
+    // 3. Groups sync metadata
+    if (!try hasTableColumn(db, "groups", "updated_at")) {
+        try db.exec("ALTER TABLE groups ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!try hasTableColumn(db, "groups", "deleted_at")) {
+        try db.exec("ALTER TABLE groups ADD COLUMN deleted_at INTEGER NOT NULL DEFAULT 0;");
+    }
+
+    // 4. Drop FK on group_dictionaries.dict_id so synced groups can reference dicts not yet installed locally
+    if (try tableSchemaContains(db, "group_dictionaries", "REFERENCES dictionaries")) {
+        try db.exec("PRAGMA foreign_keys = OFF;");
+        errdefer db.exec("PRAGMA foreign_keys = ON;") catch {};
+        try db.exec(
+            \\BEGIN TRANSACTION;
+            \\CREATE TABLE group_dictionaries_new (
+            \\    group_id      TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+            \\    dict_id       TEXT NOT NULL,
+            \\    sort_order    INTEGER NOT NULL DEFAULT 0,
+            \\    PRIMARY KEY (group_id, dict_id)
+            \\);
+            \\INSERT OR IGNORE INTO group_dictionaries_new (group_id, dict_id, sort_order)
+            \\    SELECT group_id, dict_id, sort_order FROM group_dictionaries;
+            \\DROP TABLE group_dictionaries;
+            \\ALTER TABLE group_dictionaries_new RENAME TO group_dictionaries;
+            \\CREATE INDEX IF NOT EXISTS idx_group_dicts_order ON group_dictionaries(group_id, sort_order ASC);
+            \\COMMIT;
+        );
+        try db.exec("PRAGMA foreign_keys = ON;");
+    }
+}
 
 fn formatGroupRecordJson(allocator: Allocator, rec: *const GroupRecord) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
@@ -2984,4 +3669,265 @@ test "Library dictionary groups CRUD, ordering, disabled dict inclusion, wildcar
         try std.testing.expectEqual(@as(usize, 1), listed_after.value.len);
         try std.testing.expectEqualStrings("tech-2", listed_after.value[0].id);
     }
+}
+
+test "Library schema migration preserves legacy history, bookmarks, and drops group_dictionaries dict FK" {
+    const gpa = std.testing.allocator;
+    const base_dir = "/tmp/thedict_lib_migration_test";
+    const db_path = base_dir ++ "/library.db";
+    defer {
+        fs_util.removeFile(gpa, db_path);
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-wal");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-shm");
+        fs_util.removeDir(gpa, base_dir ++ "/dicts");
+        fs_util.removeDir(gpa, base_dir ++ "/lemmas");
+        fs_util.removeDir(gpa, base_dir);
+    }
+
+    try fs_util.mkdirAll(gpa, base_dir);
+
+    // Seed an old-schema library.db without lookup_count, note, collection, updated_at, deleted_at
+    {
+        var db = try sqlite.Db.openReadWrite(gpa, db_path);
+        defer db.close();
+        try db.exec(
+            \\CREATE TABLE dictionaries (
+            \\    id TEXT PRIMARY KEY, path TEXT NOT NULL, title TEXT NOT NULL, short_title TEXT NOT NULL,
+            \\    description TEXT NOT NULL DEFAULT '', source_format TEXT NOT NULL DEFAULT '',
+            \\    enabled INTEGER NOT NULL DEFAULT 1, sort_order INTEGER NOT NULL DEFAULT 0,
+            \\    css_mode INTEGER NOT NULL DEFAULT 0, entry_count INTEGER NOT NULL DEFAULT 0,
+            \\    added_at INTEGER NOT NULL
+            \\);
+            \\CREATE TABLE groups (
+            \\    id TEXT PRIMARY KEY, name TEXT NOT NULL, icon TEXT NOT NULL DEFAULT '',
+            \\    sort_order INTEGER NOT NULL DEFAULT 0
+            \\);
+            \\CREATE TABLE group_dictionaries (
+            \\    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+            \\    dict_id TEXT NOT NULL REFERENCES dictionaries(id) ON DELETE CASCADE,
+            \\    sort_order INTEGER NOT NULL DEFAULT 0,
+            \\    PRIMARY KEY (group_id, dict_id)
+            \\);
+            \\CREATE TABLE history (
+            \\    id INTEGER PRIMARY KEY AUTOINCREMENT, word TEXT NOT NULL, norm_key TEXT NOT NULL UNIQUE,
+            \\    dict_id TEXT NOT NULL DEFAULT '', looked_up_at INTEGER NOT NULL
+            \\);
+            \\CREATE TABLE bookmarks (
+            \\    id INTEGER PRIMARY KEY AUTOINCREMENT, word TEXT NOT NULL, norm_key TEXT NOT NULL,
+            \\    dict_id TEXT NOT NULL DEFAULT '', snippet TEXT NOT NULL DEFAULT '',
+            \\    created_at INTEGER NOT NULL, UNIQUE(norm_key, dict_id)
+            \\);
+            \\INSERT INTO history (word, norm_key, dict_id, looked_up_at) VALUES ('Serendipity', 'serendipity', 'd1', 1000);
+            \\INSERT INTO bookmarks (word, norm_key, dict_id, snippet, created_at) VALUES ('Ephemeral', 'ephemeral', 'd1', 'Short-lived', 2000);
+            \\INSERT INTO groups (id, name, icon, sort_order) VALUES ('eng', 'English', 'globe', 0);
+        );
+    }
+
+    const lib = try Library.open(gpa, base_dir);
+    defer lib.close();
+
+    // Existing history row migrated with lookup_count = 1
+    const HistRow = struct { word: []const u8, lookup_count: i64 };
+    const h_json = try lib.listHistoryJson(10);
+    defer gpa.free(h_json);
+    const h_parsed = try std.json.parseFromSlice([]HistRow, gpa, h_json, .{ .ignore_unknown_fields = true });
+    defer h_parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), h_parsed.value.len);
+    try std.testing.expectEqualStrings("Serendipity", h_parsed.value[0].word);
+    try std.testing.expectEqual(@as(i64, 1), h_parsed.value[0].lookup_count);
+
+    // Existing bookmark row migrated with note="", collection="", updated_at=created_at
+    const BmRow = struct { word: []const u8, note: []const u8, collection: []const u8, created_at: i64, updated_at: i64 };
+    const b_json = try lib.listBookmarksJson(10);
+    defer gpa.free(b_json);
+    const b_parsed = try std.json.parseFromSlice([]BmRow, gpa, b_json, .{ .ignore_unknown_fields = true });
+    defer b_parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), b_parsed.value.len);
+    try std.testing.expectEqualStrings("Ephemeral", b_parsed.value[0].word);
+    try std.testing.expectEqualStrings("", b_parsed.value[0].note);
+    try std.testing.expectEqualStrings("", b_parsed.value[0].collection);
+    try std.testing.expectEqual(@as(i64, 2000), b_parsed.value[0].updated_at);
+
+    // Syncing a group referencing a dict_id not installed locally must succeed (FK dropped)
+    const merge_res = try lib.mergeSyncStateJson(
+        \\{"schema_version":1,"groups":[{"id":"remote-grp","name":"Remote","icon":"star","sort_order":1,"dict_ids":["uninstalled-dict"],"updated_at":5000,"deleted_at":0}]}
+    );
+    defer gpa.free(merge_res);
+    try std.testing.expect(std.mem.indexOf(u8, merge_res, "\"groups_merged\":1") != null);
+    try std.testing.expectEqual(@as(usize, 2), lib.groups.items.len);
+}
+
+test "Library smart history counts, sorting, deletion, and bookmark notes/collections" {
+    const gpa = std.testing.allocator;
+    const base_dir = "/tmp/thedict_lib_smart_hist_bm_test";
+    defer {
+        fs_util.removeFile(gpa, base_dir ++ "/library.db");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-wal");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-shm");
+        fs_util.removeDir(gpa, base_dir ++ "/dicts");
+        fs_util.removeDir(gpa, base_dir ++ "/lemmas");
+        fs_util.removeDir(gpa, base_dir);
+    }
+
+    const lib = try Library.open(gpa, base_dir);
+    defer lib.close();
+
+    // Smart History: increment lookup_count on repeats
+    try lib.addHistory("alpha", "d1");
+    try lib.addHistory("beta", "d1");
+    try lib.addHistory("beta", "d1");
+    try lib.addHistory("beta", "d1");
+    try lib.addHistory("gamma", "d1");
+    try lib.addHistory("gamma", "d1");
+
+    const HistRow = struct { word: []const u8, norm_key: []const u8, lookup_count: i64 };
+    const freq_json = try lib.listHistoryExJson(.most_looked_up, 2, 10);
+    defer gpa.free(freq_json);
+    const freq = try std.json.parseFromSlice([]HistRow, gpa, freq_json, .{ .ignore_unknown_fields = true });
+    defer freq.deinit();
+    try std.testing.expectEqual(@as(usize, 2), freq.value.len);
+    try std.testing.expectEqualStrings("beta", freq.value[0].word);
+    try std.testing.expectEqual(@as(i64, 3), freq.value[0].lookup_count);
+    try std.testing.expectEqualStrings("gamma", freq.value[1].word);
+    try std.testing.expectEqual(@as(i64, 2), freq.value[1].lookup_count);
+
+    // Delete single item & re-lookup resets count to 1
+    try lib.deleteHistoryItem("beta");
+    const after_del_json = try lib.listHistoryExJson(.most_looked_up, 1, 10);
+    defer gpa.free(after_del_json);
+    try std.testing.expect(std.mem.indexOf(u8, after_del_json, "\"beta\"") == null);
+
+    try lib.addHistory("beta", "d1");
+    const revived_json = try lib.listHistoryExJson(.most_looked_up, 1, 10);
+    defer gpa.free(revived_json);
+    const revived = try std.json.parseFromSlice([]HistRow, gpa, revived_json, .{ .ignore_unknown_fields = true });
+    defer revived.deinit();
+    var found_beta = false;
+    for (revived.value) |item| {
+        if (std.mem.eql(u8, item.norm_key, "beta")) {
+            try std.testing.expectEqual(@as(i64, 1), item.lookup_count);
+            found_beta = true;
+        }
+    }
+    try std.testing.expect(found_beta);
+
+    // Bookmarks with notes & collections
+    try lib.saveBookmark("Ubiquitous", "d1", "Present everywhere", "Great IELTS C1 word", "IELTS");
+    try lib.saveBookmark("Pragmatic", "d1", "Dealing with things sensibly", "Use in essays", "IELTS");
+    try lib.saveBookmark("Monad", "d2", "A monoid in the category of endofunctors", "", "Tech");
+    try lib.saveBookmark("Plain", "d1", "Uncategorized", "", "");
+
+    const ColRow = struct { name: []const u8, count: i64 };
+    const cols_json = try lib.listBookmarkCollectionsJson();
+    defer gpa.free(cols_json);
+    const cols = try std.json.parseFromSlice([]ColRow, gpa, cols_json, .{ .ignore_unknown_fields = true });
+    defer cols.deinit();
+    try std.testing.expectEqual(@as(usize, 2), cols.value.len);
+    try std.testing.expectEqualStrings("IELTS", cols.value[0].name);
+    try std.testing.expectEqual(@as(i64, 2), cols.value[0].count);
+    try std.testing.expectEqualStrings("Tech", cols.value[1].name);
+    try std.testing.expectEqual(@as(i64, 1), cols.value[1].count);
+
+    const BmRow = struct { word: []const u8, note: []const u8, collection: []const u8 };
+    const ielts_json = try lib.listBookmarksExJson("IELTS", 50);
+    defer gpa.free(ielts_json);
+    const ielts = try std.json.parseFromSlice([]BmRow, gpa, ielts_json, .{ .ignore_unknown_fields = true });
+    defer ielts.deinit();
+    try std.testing.expectEqual(@as(usize, 2), ielts.value.len);
+
+    const uncat_json = try lib.listBookmarksExJson("", 50);
+    defer gpa.free(uncat_json);
+    const uncat = try std.json.parseFromSlice([]BmRow, gpa, uncat_json, .{ .ignore_unknown_fields = true });
+    defer uncat.deinit();
+    try std.testing.expectEqual(@as(usize, 1), uncat.value.len);
+    try std.testing.expectEqualStrings("Plain", uncat.value[0].word);
+}
+
+test "Library sync export and deterministic merge (LWW, max lookup_count, tombstones)" {
+    const gpa = std.testing.allocator;
+    const dir_a = "/tmp/thedict_lib_sync_a";
+    const dir_b = "/tmp/thedict_lib_sync_b";
+    defer {
+        for ([_][]const u8{ dir_a, dir_b }) |d| {
+            const p1 = std.fmt.allocPrint(gpa, "{s}/library.db", .{d}) catch continue;
+            defer gpa.free(p1);
+            fs_util.removeFile(gpa, p1);
+            const p2 = std.fmt.allocPrint(gpa, "{s}/library.db-wal", .{d}) catch continue;
+            defer gpa.free(p2);
+            fs_util.removeFile(gpa, p2);
+            const p3 = std.fmt.allocPrint(gpa, "{s}/library.db-shm", .{d}) catch continue;
+            defer gpa.free(p3);
+            fs_util.removeFile(gpa, p3);
+            const d1 = std.fmt.allocPrint(gpa, "{s}/dicts", .{d}) catch continue;
+            defer gpa.free(d1);
+            fs_util.removeDir(gpa, d1);
+            const d2 = std.fmt.allocPrint(gpa, "{s}/lemmas", .{d}) catch continue;
+            defer gpa.free(d2);
+            fs_util.removeDir(gpa, d2);
+            fs_util.removeDir(gpa, d);
+        }
+    }
+
+    const lib_a = try Library.open(gpa, dir_a);
+    defer lib_a.close();
+    const lib_b = try Library.open(gpa, dir_b);
+    defer lib_b.close();
+
+    // Device A: lookup "ephemeral" x3, save bookmark with note
+    try lib_a.addHistory("ephemeral", "d1");
+    try lib_a.addHistory("ephemeral", "d1");
+    try lib_a.addHistory("ephemeral", "d1");
+    try lib_a.saveBookmark("ephemeral", "d1", "lasting a very short time", "Note A", "Vocab");
+
+    // Device B: lookup "ephemeral" x1 and "lucid" x2
+    try lib_b.addHistory("ephemeral", "d1");
+    try lib_b.addHistory("lucid", "d2");
+    try lib_b.addHistory("lucid", "d2");
+
+    // Sync A -> B
+    const export_a = try lib_a.exportSyncStateJson(0);
+    defer gpa.free(export_a);
+    const merge_b = try lib_b.mergeSyncStateJson(export_a);
+    defer gpa.free(merge_b);
+    try std.testing.expect(std.mem.indexOf(u8, merge_b, "\"history_merged\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, merge_b, "\"bookmarks_merged\":1") != null);
+
+    // Re-applying same payload is idempotent (0 changes, count stays 3)
+    const merge_b_again = try lib_b.mergeSyncStateJson(export_a);
+    defer gpa.free(merge_b_again);
+    try std.testing.expect(std.mem.indexOf(u8, merge_b_again, "\"history_merged\":0") != null);
+
+    // Verify B now has ephemeral with lookup_count = 3 and bookmark Note A
+    const HistRow = struct { norm_key: []const u8, lookup_count: i64 };
+    const b_hist_json = try lib_b.listHistoryExJson(.most_looked_up, 1, 10);
+    defer gpa.free(b_hist_json);
+    const b_hist = try std.json.parseFromSlice([]HistRow, gpa, b_hist_json, .{ .ignore_unknown_fields = true });
+    defer b_hist.deinit();
+    try std.testing.expectEqual(@as(usize, 2), b_hist.value.len);
+    try std.testing.expectEqualStrings("ephemeral", b_hist.value[0].norm_key);
+    try std.testing.expectEqual(@as(i64, 3), b_hist.value[0].lookup_count);
+
+    // Test tombstone delete vs newer resurrection via explicit timestamps
+    const del_payload =
+        \\{"schema_version":1,"history":[{"word":"lucid","norm_key":"lucid","dict_id":"d2","looked_up_at":100,"lookup_count":2,"deleted_at":9999999999}]}
+    ;
+    const m_del = try lib_b.mergeSyncStateJson(del_payload);
+    defer gpa.free(m_del);
+    const after_del = try lib_b.listHistoryJson(10);
+    defer gpa.free(after_del);
+    try std.testing.expect(std.mem.indexOf(u8, after_del, "\"lucid\"") == null);
+
+    // Newer lookup resurrects deleted history item
+    const revive_payload =
+        \\{"schema_version":1,"history":[{"word":"lucid","norm_key":"lucid","dict_id":"d2","looked_up_at":10000000005,"lookup_count":4,"deleted_at":0}]}
+    ;
+    const m_rev = try lib_b.mergeSyncStateJson(revive_payload);
+    defer gpa.free(m_rev);
+    const after_rev = try lib_b.listHistoryJson(10);
+    defer gpa.free(after_rev);
+    try std.testing.expect(std.mem.indexOf(u8, after_rev, "\"lucid\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after_rev, "\"lookup_count\":4") != null);
+
+    // Malformed JSON returns error.InvalidArgument
+    try std.testing.expectError(error.InvalidArgument, lib_b.mergeSyncStateJson("{not-json"));
 }

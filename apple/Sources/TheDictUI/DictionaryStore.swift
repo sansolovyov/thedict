@@ -10,6 +10,7 @@ public final class DictionaryStore {
     public private(set) var searchHits: [SearchHit] = []
     public private(set) var history: [HistoryItem] = []
     public private(set) var bookmarks: [BookmarkItem] = []
+    public private(set) var bookmarkCollections: [BookmarkCollectionInfo] = []
     public private(set) var currentLookup: LookupResult?
     public private(set) var collapsedDictIds: Set<String> = []
     public private(set) var backStack: [String] = []
@@ -17,6 +18,7 @@ public final class DictionaryStore {
     public private(set) var isAutoFullTextFallback = false
     public private(set) var isBuildingFullTextIndex = false
     public private(set) var indexingProgress: FullTextIndexingProgress?
+    public private(set) var syncStatus: SyncStatus = .disabled
     /// Temporary scope override applied by a deep link (e.g. `thedict://lookup?word=...&dict=...`).
     /// Does not overwrite the user's persisted `selectedScope`.
     public private(set) var temporaryScopeOverride: SearchScope?
@@ -24,6 +26,14 @@ public final class DictionaryStore {
 
     public var query: String = ""
     public var searchMode: SearchMode = .headwords
+    public var historySortMode: HistorySortMode = .recent
+    /// `nil` = all bookmarks, `""` = uncategorized, non-empty = specific collection.
+    public var selectedBookmarkCollection: String? = nil
+    public var syncProvider: SyncProvider {
+        didSet {
+            userDefaults.set(syncProvider.rawValue, forKey: Self.syncProviderKey)
+        }
+    }
     /// Active search/lookup scope (`all`, a `group`, or a single `dictionary`), persisted across launches.
     public var selectedScope: SearchScope {
         didSet {
@@ -89,6 +99,7 @@ public final class DictionaryStore {
     }
 
     public let library: TheDictLibrary
+    public let syncCoordinator: SyncCoordinator
     private let userDefaults: UserDefaults
     private var searchTask: Task<Void, Never>?
     private var indexingTask: Task<Void, Never>?
@@ -98,11 +109,23 @@ public final class DictionaryStore {
     private static let selectedScopeKey = "thedict.selectedScope"
     private static let clipboardAutoLookupModeKey = "thedict.clipboardAutoLookupMode"
     private static let hasSeenClipboardOnboardingKey = "thedict.hasSeenClipboardOnboarding"
+    private static let syncProviderKey = "thedict.syncProvider"
 
-    public init(library: TheDictLibrary, userDefaults: UserDefaults = .standard) {
+    public init(
+        library: TheDictLibrary,
+        userDefaults: UserDefaults = .standard,
+        syncCoordinator: SyncCoordinator? = nil
+    ) {
         self.library = library
+        self.syncCoordinator = syncCoordinator ?? SyncCoordinator(library: library)
         self.userDefaults = userDefaults
         self.selectedScope = SearchScope(rawFilter: userDefaults.string(forKey: Self.selectedScopeKey))
+        if let rawSync = userDefaults.string(forKey: Self.syncProviderKey),
+           let provider = SyncProvider(rawValue: rawSync) {
+            self.syncProvider = provider
+        } else {
+            self.syncProvider = .off
+        }
         if let rawClip = userDefaults.string(forKey: Self.clipboardAutoLookupModeKey),
            let clipMode = ClipboardAutoLookupMode(rawValue: rawClip) {
             self.clipboardAutoLookupMode = clipMode
@@ -132,12 +155,116 @@ public final class DictionaryStore {
         do {
             dictionaries = try await library.listDictionaries()
             groups = try await library.listGroups()
-            history = try await library.listHistory(limit: 50)
-            bookmarks = try await library.listBookmarks(limit: 200)
+            await reloadHistory()
+            await reloadBookmarks()
             validateSelectedScope()
+            await configureSync(provider: syncProvider)
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    public func reloadHistory() async {
+        if let items = try? await library.listHistory(sort: historySortMode, minCount: 0, limit: 100) {
+            history = items
+        }
+    }
+
+    public func setHistorySortMode(_ mode: HistorySortMode) async {
+        guard historySortMode != mode else { return }
+        historySortMode = mode
+        await reloadHistory()
+    }
+
+    public func deleteHistoryItem(_ item: HistoryItem) async {
+        do {
+            try await library.deleteHistoryItem(normKey: item.normKey)
+            await reloadHistory()
+            await syncCoordinator.notifyLocalChanges()
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func reloadBookmarks() async {
+        if let cols = try? await library.listBookmarkCollections() {
+            bookmarkCollections = cols
+            if let selected = selectedBookmarkCollection,
+               !selected.isEmpty,
+               !cols.contains(where: { $0.name == selected }) {
+                selectedBookmarkCollection = nil
+            }
+        }
+        if let items = try? await library.listBookmarks(collection: selectedBookmarkCollection, limit: 200) {
+            bookmarks = items
+        }
+    }
+
+    public func selectBookmarkCollection(_ collection: String?) async {
+        selectedBookmarkCollection = collection
+        await reloadBookmarks()
+    }
+
+    public func saveBookmark(
+        word: String,
+        dictId: String,
+        snippet: String,
+        note: String,
+        collection: String
+    ) async {
+        do {
+            try await library.saveBookmark(
+                word: word,
+                dictId: dictId,
+                snippet: snippet,
+                note: note,
+                collection: collection
+            )
+            await reloadBookmarks()
+            await syncCoordinator.notifyLocalChanges()
+            if currentLookup != nil {
+                await rerenderCurrent()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func deleteBookmark(_ item: BookmarkItem) async {
+        do {
+            _ = try await library.toggleBookmark(word: item.word, dictId: item.dictId, snippet: item.snippet)
+            await reloadBookmarks()
+            await syncCoordinator.notifyLocalChanges()
+            if currentLookup != nil {
+                await rerenderCurrent()
+            }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    public func configureSync(provider: SyncProvider) async {
+        syncProvider = provider
+        syncStatus = await syncCoordinator.configure(provider: provider) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.reloadSyncedData()
+            }
+        }
+    }
+
+    public func syncNow() async {
+        syncStatus = .syncing
+        syncStatus = await syncCoordinator.syncNow()
+        await reloadSyncedData()
+    }
+
+    public func reloadSyncedData() async {
+        if let updatedGroups = try? await library.listGroups() {
+            groups = updatedGroups
+            validateSelectedScope()
+        }
+        await reloadHistory()
+        await reloadBookmarks()
     }
 
     private func validateSelectedScope() {
@@ -338,10 +465,11 @@ public final class DictionaryStore {
                 fontScale: fontScale
             )
             currentLookup = res
-            if res.found {
+            if res.found && pushHistory {
                 let historyWord = res.resolvedLemmas.isEmpty ? trimmed : (res.entries.first?.headword ?? trimmed)
                 try? await library.addHistory(word: historyWord, dictId: effectiveScope.dictId ?? "")
-                history = (try? await library.listHistory(limit: 50)) ?? history
+                await reloadHistory()
+                await syncCoordinator.notifyLocalChanges()
             }
         } catch {
             errorMessage = error.localizedDescription
@@ -454,7 +582,8 @@ public final class DictionaryStore {
             }
             currentLookup = res
             try? await library.addHistory(word: hit.word, dictId: hit.dictId)
-            history = (try? await library.listHistory(limit: 50)) ?? history
+            await reloadHistory()
+            await syncCoordinator.notifyLocalChanges()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -497,7 +626,8 @@ public final class DictionaryStore {
                 dictId: first.dictId,
                 snippet: first.snippet
             )
-            bookmarks = try await library.listBookmarks(limit: 200)
+            await reloadBookmarks()
+            await syncCoordinator.notifyLocalChanges()
             await rerenderCurrent()
         } catch {
             errorMessage = error.localizedDescription
@@ -661,6 +791,7 @@ public final class DictionaryStore {
         do {
             let saved = try await library.saveGroup(id: id, name: name, icon: icon, dictIds: dictIds)
             groups = try await library.listGroups()
+            await syncCoordinator.notifyLocalChanges()
             if selectedScope == .group(saved.id) {
                 await selectScope(selectedScope)
             }
@@ -675,6 +806,7 @@ public final class DictionaryStore {
         do {
             try await library.deleteGroup(id: group.id)
             groups = try await library.listGroups()
+            await syncCoordinator.notifyLocalChanges()
             if selectedScope == .group(group.id) {
                 await selectScope(.all)
             }
@@ -689,6 +821,7 @@ public final class DictionaryStore {
         groups = reordered
         do {
             try await library.setGroupOrder(reordered.map(\.id))
+            await syncCoordinator.notifyLocalChanges()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -706,5 +839,6 @@ public final class DictionaryStore {
     public func clearHistory() async {
         try? await library.clearHistory()
         history = []
+        await syncCoordinator.notifyLocalChanges()
     }
 }

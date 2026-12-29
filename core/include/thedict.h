@@ -22,6 +22,11 @@ typedef enum TheDictCssMode {
     THEDICT_CSS_DICT_RAW        = 2, // Use dictionary CSS as-is with minimal container reset
 } TheDictCssMode;
 
+typedef enum TheDictHistorySort {
+    THEDICT_HISTORY_SORT_RECENT         = 0, // Most recently looked up first
+    THEDICT_HISTORY_SORT_MOST_LOOKED_UP = 1, // Highest lookup_count first, tie-break by recency
+} TheDictHistorySort;
+
 // --- Lifecycle ---
 
 /// Open (or initialize) a dictionary library in `data_dir`.
@@ -326,7 +331,24 @@ int32_t thedict_add_history(
 /// List recent search history entries as a JSON array.
 char* thedict_list_history(TheDictLibrary* lib, uint32_t limit, char** err_out);
 
-/// Clear all search history. Returns 0 on success.
+/// List search history with sorting (`TheDictHistorySort`) and minimum `lookup_count` filter.
+/// Returns JSON array: `[{"word":"...","norm_key":"...","dict_id":"...","looked_up_at":123,"lookup_count":4}]`
+char* thedict_list_history_ex(
+    TheDictLibrary* lib,
+    int32_t sort_mode,
+    uint32_t min_count,
+    uint32_t limit,
+    char** err_out
+);
+
+/// Soft-delete a single history entry by `norm_key` (records a tombstone for sync). Returns 0 on success.
+int32_t thedict_delete_history_item(
+    TheDictLibrary* lib,
+    const char* norm_key,
+    char** err_out
+);
+
+/// Clear all search history (soft-deletes active entries with tombstones). Returns 0 on success.
 int32_t thedict_clear_history(TheDictLibrary* lib, char** err_out);
 
 /// Toggle a bookmark for `(word, dict_id)`.
@@ -339,8 +361,55 @@ int32_t thedict_toggle_bookmark(
     char** err_out
 );
 
-/// List bookmarks as a JSON array.
+/// Create or update a bookmark with optional `note` and `collection` without toggling it off.
+/// Returns 0 on success.
+int32_t thedict_save_bookmark(
+    TheDictLibrary* lib,
+    const char* word,
+    const char* dict_id,
+    const char* snippet,
+    const char* note,
+    const char* collection,
+    char** err_out
+);
+
+/// List bookmarks as a JSON array (includes `note`, `collection`, `updated_at`).
 char* thedict_list_bookmarks(TheDictLibrary* lib, uint32_t limit, char** err_out);
+
+/// List bookmarks filtered by optional `collection_filter`:
+///   - NULL: all active bookmarks
+///   - `""`: uncategorized bookmarks only
+///   - `"IELTS"`: bookmarks in that collection
+char* thedict_list_bookmarks_ex(
+    TheDictLibrary* lib,
+    const char* collection_filter,
+    uint32_t limit,
+    char** err_out
+);
+
+/// List distinct non-empty bookmark collections with counts:
+/// `[{"name":"IELTS","count":12}]`
+char* thedict_list_bookmark_collections(TheDictLibrary* lib, char** err_out);
+
+// --- Cross-Device Sync ---
+
+/// Export history, bookmarks, and dictionary groups modified since `since_ts` (0 = full snapshot),
+/// including soft-delete tombstones (`deleted_at > 0`).
+/// Returns JSON: `{"schema_version":1,"exported_at":...,"history":[...],"bookmarks":[...],"groups":[...]}`
+char* thedict_export_sync_state(
+    TheDictLibrary* lib,
+    int64_t since_ts,
+    char** err_out
+);
+
+/// Deterministically merge a remote sync payload JSON (full or partial) into `library.db`
+/// in a single transaction (LWW timestamps, `max(lookup_count)`, tombstone resolution).
+/// Returns JSON summary: `{"history_merged":N,"bookmarks_merged":M,"groups_merged":K}`
+char* thedict_merge_sync_state(
+    TheDictLibrary* lib,
+    const char* payload_json,
+    char** err_out
+);
 
 #ifdef __cplusplus
 }

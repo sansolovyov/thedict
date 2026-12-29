@@ -409,19 +409,56 @@ public struct LookupResult: Codable, Sendable {
     }
 }
 
+public enum HistorySortMode: Int32, CaseIterable, Sendable, Codable {
+    case recent = 0
+    case mostLookedUp = 1
+
+    public var label: String {
+        switch self {
+        case .recent: return "Recent"
+        case .mostLookedUp: return "Frequent"
+        }
+    }
+}
+
 public struct HistoryItem: Codable, Identifiable, Hashable, Sendable {
     public let word: String
     public let normKey: String
     public let dictId: String
     public let lookedUpAt: Int64
+    public let lookupCount: Int64
 
     public var id: String { normKey }
+
+    public init(
+        word: String,
+        normKey: String,
+        dictId: String = "",
+        lookedUpAt: Int64,
+        lookupCount: Int64 = 1
+    ) {
+        self.word = word
+        self.normKey = normKey
+        self.dictId = dictId
+        self.lookedUpAt = lookedUpAt
+        self.lookupCount = lookupCount
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        word = try container.decode(String.self, forKey: .word)
+        normKey = try container.decode(String.self, forKey: .normKey)
+        dictId = try container.decodeIfPresent(String.self, forKey: .dictId) ?? ""
+        lookedUpAt = try container.decode(Int64.self, forKey: .lookedUpAt)
+        lookupCount = try container.decodeIfPresent(Int64.self, forKey: .lookupCount) ?? 1
+    }
 
     enum CodingKeys: String, CodingKey {
         case word
         case normKey = "norm_key"
         case dictId = "dict_id"
         case lookedUpAt = "looked_up_at"
+        case lookupCount = "lookup_count"
     }
 }
 
@@ -430,15 +467,271 @@ public struct BookmarkItem: Codable, Identifiable, Hashable, Sendable {
     public let normKey: String
     public let dictId: String
     public let snippet: String
+    public var note: String
+    public var collection: String
     public let createdAt: Int64
+    public let updatedAt: Int64
 
     public var id: String { "\(dictId):\(normKey)" }
 
+    public init(
+        word: String,
+        normKey: String,
+        dictId: String = "",
+        snippet: String = "",
+        note: String = "",
+        collection: String = "",
+        createdAt: Int64,
+        updatedAt: Int64? = nil
+    ) {
+        self.word = word
+        self.normKey = normKey
+        self.dictId = dictId
+        self.snippet = snippet
+        self.note = note
+        self.collection = collection
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt ?? createdAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        word = try container.decode(String.self, forKey: .word)
+        normKey = try container.decode(String.self, forKey: .normKey)
+        dictId = try container.decodeIfPresent(String.self, forKey: .dictId) ?? ""
+        snippet = try container.decodeIfPresent(String.self, forKey: .snippet) ?? ""
+        note = try container.decodeIfPresent(String.self, forKey: .note) ?? ""
+        collection = try container.decodeIfPresent(String.self, forKey: .collection) ?? ""
+        let created = try container.decode(Int64.self, forKey: .createdAt)
+        createdAt = created
+        updatedAt = try container.decodeIfPresent(Int64.self, forKey: .updatedAt) ?? created
+    }
+
     enum CodingKeys: String, CodingKey {
-        case word, snippet
+        case word, snippet, note, collection
         case normKey = "norm_key"
         case dictId = "dict_id"
         case createdAt = "created_at"
+        case updatedAt = "updated_at"
+    }
+}
+
+public struct BookmarkCollectionInfo: Codable, Identifiable, Hashable, Sendable {
+    public let name: String
+    public let count: Int64
+
+    public var id: String { name }
+
+    public init(name: String, count: Int64) {
+        self.name = name
+        self.count = count
+    }
+}
+
+// MARK: - Cross-Device Sync Models
+
+public struct SyncHistoryRecord: Codable, Hashable, Sendable {
+    public let word: String
+    public let normKey: String
+    public let dictId: String
+    public let lookedUpAt: Int64
+    public let lookupCount: Int64
+    public let deletedAt: Int64
+
+    public init(
+        word: String,
+        normKey: String,
+        dictId: String = "",
+        lookedUpAt: Int64,
+        lookupCount: Int64 = 1,
+        deletedAt: Int64 = 0
+    ) {
+        self.word = word
+        self.normKey = normKey
+        self.dictId = dictId
+        self.lookedUpAt = lookedUpAt
+        self.lookupCount = lookupCount
+        self.deletedAt = deletedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case word
+        case normKey = "norm_key"
+        case dictId = "dict_id"
+        case lookedUpAt = "looked_up_at"
+        case lookupCount = "lookup_count"
+        case deletedAt = "deleted_at"
+    }
+}
+
+public struct SyncBookmarkRecord: Codable, Hashable, Sendable {
+    public let word: String
+    public let normKey: String
+    public let dictId: String
+    public let snippet: String
+    public let note: String
+    public let collection: String
+    public let createdAt: Int64
+    public let updatedAt: Int64
+    public let deletedAt: Int64
+
+    public init(
+        word: String,
+        normKey: String,
+        dictId: String = "",
+        snippet: String = "",
+        note: String = "",
+        collection: String = "",
+        createdAt: Int64,
+        updatedAt: Int64,
+        deletedAt: Int64 = 0
+    ) {
+        self.word = word
+        self.normKey = normKey
+        self.dictId = dictId
+        self.snippet = snippet
+        self.note = note
+        self.collection = collection
+        self.createdAt = createdAt
+        self.updatedAt = updatedAt
+        self.deletedAt = deletedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case word, snippet, note, collection
+        case normKey = "norm_key"
+        case dictId = "dict_id"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case deletedAt = "deleted_at"
+    }
+}
+
+public struct SyncGroupRecord: Codable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let icon: String
+    public let sortOrder: Int32
+    public let dictIds: [String]
+    public let updatedAt: Int64
+    public let deletedAt: Int64
+
+    public init(
+        id: String,
+        name: String,
+        icon: String = "",
+        sortOrder: Int32 = 0,
+        dictIds: [String] = [],
+        updatedAt: Int64,
+        deletedAt: Int64 = 0
+    ) {
+        self.id = id
+        self.name = name
+        self.icon = icon
+        self.sortOrder = sortOrder
+        self.dictIds = dictIds
+        self.updatedAt = updatedAt
+        self.deletedAt = deletedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, icon
+        case sortOrder = "sort_order"
+        case dictIds = "dict_ids"
+        case updatedAt = "updated_at"
+        case deletedAt = "deleted_at"
+    }
+}
+
+public struct SyncPayload: Codable, Hashable, Sendable {
+    public let schemaVersion: Int
+    public let exportedAt: Int64
+    public let history: [SyncHistoryRecord]
+    public let bookmarks: [SyncBookmarkRecord]
+    public let groups: [SyncGroupRecord]
+
+    public init(
+        schemaVersion: Int = 1,
+        exportedAt: Int64 = 0,
+        history: [SyncHistoryRecord] = [],
+        bookmarks: [SyncBookmarkRecord] = [],
+        groups: [SyncGroupRecord] = []
+    ) {
+        self.schemaVersion = schemaVersion
+        self.exportedAt = exportedAt
+        self.history = history
+        self.bookmarks = bookmarks
+        self.groups = groups
+    }
+
+    public var isEmpty: Bool {
+        history.isEmpty && bookmarks.isEmpty && groups.isEmpty
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case history, bookmarks, groups
+        case schemaVersion = "schema_version"
+        case exportedAt = "exported_at"
+    }
+}
+
+public struct SyncMergeSummary: Codable, Hashable, Sendable {
+    public let historyMerged: Int
+    public let bookmarksMerged: Int
+    public let groupsMerged: Int
+
+    public init(historyMerged: Int = 0, bookmarksMerged: Int = 0, groupsMerged: Int = 0) {
+        self.historyMerged = historyMerged
+        self.bookmarksMerged = bookmarksMerged
+        self.groupsMerged = groupsMerged
+    }
+
+    public var totalMerged: Int {
+        historyMerged + bookmarksMerged + groupsMerged
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case historyMerged = "history_merged"
+        case bookmarksMerged = "bookmarks_merged"
+        case groupsMerged = "groups_merged"
+    }
+}
+
+public enum SyncProvider: String, CaseIterable, Sendable, Codable {
+    case off
+    case iCloud
+
+    public var label: String {
+        switch self {
+        case .off: return "Off"
+        case .iCloud: return "iCloud"
+        }
+    }
+}
+
+public enum SyncStatus: Sendable, Equatable {
+    case disabled
+    case unavailable(String)
+    case idle(lastSyncedAt: Date?)
+    case syncing
+    case error(String)
+
+    public var descriptionText: String {
+        switch self {
+        case .disabled:
+            return "Sync is off"
+        case .unavailable(let reason):
+            return reason
+        case .idle(let date):
+            if let date {
+                return "Last synced \(date.formatted(date: .omitted, time: .shortened))"
+            }
+            return "Ready to sync"
+        case .syncing:
+            return "Syncing…"
+        case .error(let msg):
+            return "Sync error: \(msg)"
+        }
     }
 }
 

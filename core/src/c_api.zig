@@ -740,17 +740,48 @@ export fn thedict_list_history(
     limit: u32,
     err_out: ?*?[*:0]u8,
 ) ?[*:0]u8 {
+    return thedict_list_history_ex(lib, 0, 0, limit, err_out);
+}
+
+export fn thedict_list_history_ex(
+    lib: ?*TheDictLibrary,
+    sort_mode: i32,
+    min_count: u32,
+    limit: u32,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
     if (err_out) |o| o.* = null;
     const l = lib orelse {
         setErr(err_out, error.InvalidArgument);
         return null;
     };
-    const json = l.listHistoryJson(limit) catch |err| {
+    const json = l.listHistoryExJson(td.library.HistorySort.fromInt(sort_mode), min_count, limit) catch |err| {
         setErr(err_out, err);
         return null;
     };
     defer c_allocator.free(json);
     return dupCString(json);
+}
+
+export fn thedict_delete_history_item(
+    lib: ?*TheDictLibrary,
+    norm_key: ?[*:0]const u8,
+    err_out: ?*?[*:0]u8,
+) i32 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    const key = optSpan(norm_key) orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    l.deleteHistoryItem(key) catch |err| {
+        setErr(err_out, err);
+        return -1;
+    };
+    return 0;
 }
 
 export fn thedict_clear_history(lib: ?*TheDictLibrary, err_out: ?*?[*:0]u8) i32 {
@@ -788,8 +819,46 @@ export fn thedict_toggle_bookmark(
     return if (added) 1 else 0;
 }
 
+export fn thedict_save_bookmark(
+    lib: ?*TheDictLibrary,
+    word: ?[*:0]const u8,
+    dict_id: ?[*:0]const u8,
+    snippet: ?[*:0]const u8,
+    note: ?[*:0]const u8,
+    collection: ?[*:0]const u8,
+    err_out: ?*?[*:0]u8,
+) i32 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    const w = optSpan(word) orelse {
+        setErr(err_out, error.InvalidArgument);
+        return -1;
+    };
+    const d = optSpan(dict_id) orelse "";
+    const s = optSpan(snippet) orelse "";
+    const n = optSpan(note) orelse "";
+    const c = optSpan(collection) orelse "";
+    l.saveBookmark(w, d, s, n, c) catch |err| {
+        setErr(err_out, err);
+        return -1;
+    };
+    return 0;
+}
+
 export fn thedict_list_bookmarks(
     lib: ?*TheDictLibrary,
+    limit: u32,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
+    return thedict_list_bookmarks_ex(lib, null, limit, err_out);
+}
+
+export fn thedict_list_bookmarks_ex(
+    lib: ?*TheDictLibrary,
+    collection_filter: ?[*:0]const u8,
     limit: u32,
     err_out: ?*?[*:0]u8,
 ) ?[*:0]u8 {
@@ -798,7 +867,65 @@ export fn thedict_list_bookmarks(
         setErr(err_out, error.InvalidArgument);
         return null;
     };
-    const json = l.listBookmarksJson(limit) catch |err| {
+    const filter: ?[]const u8 = if (collection_filter) |p| std.mem.span(p) else null;
+    const json = l.listBookmarksExJson(filter, limit) catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer c_allocator.free(json);
+    return dupCString(json);
+}
+
+export fn thedict_list_bookmark_collections(
+    lib: ?*TheDictLibrary,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const json = l.listBookmarkCollectionsJson() catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer c_allocator.free(json);
+    return dupCString(json);
+}
+
+export fn thedict_export_sync_state(
+    lib: ?*TheDictLibrary,
+    since_ts: i64,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const json = l.exportSyncStateJson(since_ts) catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer c_allocator.free(json);
+    return dupCString(json);
+}
+
+export fn thedict_merge_sync_state(
+    lib: ?*TheDictLibrary,
+    payload_json: ?[*:0]const u8,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const payload = optSpan(payload_json) orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const json = l.mergeSyncStateJson(payload) catch |err| {
         setErr(err_out, err);
         return null;
     };
@@ -1067,4 +1194,64 @@ test "C ABI dictionary groups CRUD and scoped search/lookup" {
     try std.testing.expect(err == null and empty_list != null);
     defer thedict_free_string(empty_list);
     try std.testing.expectEqualStrings("[]", std.mem.span(empty_list.?));
+}
+
+test "C ABI smart history, bookmark notes/collections, and sync state" {
+    const base_dir = "/tmp/thedict_c_abi_smart_sync_test";
+    defer {
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db-wal");
+        td.fs_util.removeFile(c_allocator, base_dir ++ "/library.db-shm");
+        td.fs_util.removeDir(c_allocator, base_dir ++ "/dicts");
+        td.fs_util.removeDir(c_allocator, base_dir ++ "/lemmas");
+        td.fs_util.removeDir(c_allocator, base_dir);
+    }
+
+    var err: ?[*:0]u8 = null;
+    const lib = thedict_open(base_dir, &err);
+    try std.testing.expect(err == null and lib != null);
+    defer thedict_close(lib);
+
+    // Smart history
+    try std.testing.expectEqual(@as(i32, 0), thedict_add_history(lib, "Eloquent", "d1", &err));
+    try std.testing.expectEqual(@as(i32, 0), thedict_add_history(lib, "Eloquent", "d1", &err));
+    try std.testing.expectEqual(@as(i32, 0), thedict_add_history(lib, "Rare", "d1", &err));
+
+    const freq = thedict_list_history_ex(lib, 1, 2, 10, &err);
+    try std.testing.expect(err == null and freq != null);
+    defer thedict_free_string(freq);
+    const freq_str = std.mem.span(freq.?);
+    try std.testing.expect(std.mem.indexOf(u8, freq_str, "\"lookup_count\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, freq_str, "Rare") == null);
+
+    try std.testing.expectEqual(@as(i32, 0), thedict_delete_history_item(lib, "rare", &err));
+
+    // Bookmarks with notes & collections
+    try std.testing.expectEqual(@as(i32, 0), thedict_save_bookmark(lib, "Eloquent", "d1", "Fluent", "Nice word", "IELTS", &err));
+    const bm_ielts = thedict_list_bookmarks_ex(lib, "IELTS", 10, &err);
+    try std.testing.expect(err == null and bm_ielts != null);
+    defer thedict_free_string(bm_ielts);
+    const bm_str = std.mem.span(bm_ielts.?);
+    try std.testing.expect(std.mem.indexOf(u8, bm_str, "\"note\":\"Nice word\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bm_str, "\"collection\":\"IELTS\"") != null);
+
+    const cols = thedict_list_bookmark_collections(lib, &err);
+    try std.testing.expect(err == null and cols != null);
+    defer thedict_free_string(cols);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(cols.?), "\"name\":\"IELTS\"") != null);
+
+    // Sync export & merge
+    const exported = thedict_export_sync_state(lib, 0, &err);
+    try std.testing.expect(err == null and exported != null);
+    defer thedict_free_string(exported);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(exported.?), "\"schema_version\":1") != null);
+
+    const merged = thedict_merge_sync_state(
+        lib,
+        "{\"schema_version\":1,\"bookmarks\":[{\"word\":\"Synced\",\"norm_key\":\"synced\",\"dict_id\":\"d1\",\"snippet\":\"S\",\"note\":\"From remote\",\"collection\":\"Remote\",\"created_at\":100,\"updated_at\":200,\"deleted_at\":0}]}",
+        &err,
+    );
+    try std.testing.expect(err == null and merged != null);
+    defer thedict_free_string(merged);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(merged.?), "\"bookmarks_merged\":1") != null);
 }

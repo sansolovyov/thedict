@@ -835,27 +835,54 @@ public struct DictionaryRootView: View {
                             searchFocused = false
                             Task { await store.openWord(item.word) }
                         } label: {
-                            HStack {
-                                Image(systemName: "clock")
-                                    .foregroundStyle(.tertiary)
+                            HStack(spacing: 8) {
+                                Image(systemName: store.historySortMode == .mostLookedUp ? "flame" : "clock")
+                                    .foregroundStyle(store.historySortMode == .mostLookedUp && item.lookupCount >= 2 ? Color.orange : Color.secondary.opacity(0.6))
                                     .font(.system(size: 14))
                                 Text(item.word)
                                     .font(.system(size: 16))
                                 Spacer()
+                                if item.lookupCount >= 2 {
+                                    Text("×\(item.lookupCount)")
+                                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(.secondary.opacity(0.14), in: Capsule())
+                                }
                             }
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .swipeActions {
+                            Button("Delete", role: .destructive) {
+                                Task { await store.deleteHistoryItem(item) }
+                            }
+                        }
                     }
                 } header: {
-                    HStack {
-                        Text("Recent")
+                    HStack(spacing: 10) {
+                        Picker("History Sort", selection: Binding(
+                            get: { store.historySortMode },
+                            set: { newMode in
+                                Task { await store.setHistorySortMode(newMode) }
+                            }
+                        )) {
+                            ForEach(HistorySortMode.allCases, id: \.self) { mode in
+                                Text(mode.label).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .frame(maxWidth: 180)
+                        .accessibilityIdentifier("history-sort-picker")
+
                         Spacer()
                         Button("Clear") {
                             Task { await store.clearHistory() }
                         }
                         .font(.caption)
                     }
+                    .textCase(nil)
                 }
             }
             .listStyle(.plain)
@@ -1006,6 +1033,38 @@ private struct DictionariesManagerView: View {
                             }
                         } else {
                             dictionaryRows
+                        }
+
+                        Section {
+                            Picker("Provider", selection: Binding(
+                                get: { store.syncProvider },
+                                set: { newProvider in
+                                    Task { await store.configureSync(provider: newProvider) }
+                                }
+                            )) {
+                                ForEach(SyncProvider.allCases, id: \.self) { provider in
+                                    Text(provider.label).tag(provider)
+                                }
+                            }
+                            .accessibilityIdentifier("sync-provider-picker")
+
+                            HStack {
+                                Text(store.syncStatus.descriptionText)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                if store.syncProvider != .off {
+                                    Button("Sync Now") {
+                                        Task { await store.syncNow() }
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .disabled(store.syncStatus == .syncing)
+                                }
+                            }
+                        } header: {
+                            Text("Sync")
+                        } footer: {
+                            Text("Syncs history, bookmarks, notes, and groups. Dictionary files remain stored locally.")
                         }
 
                         #if os(iOS)
@@ -1302,31 +1361,78 @@ private struct BookmarksHistoryView: View {
     @Bindable var store: DictionaryStore
     let onSelectWord: (String) -> Void
     @Environment(\.dismiss) private var dismiss
+    @State private var editingBookmark: BookmarkItem?
 
     var body: some View {
         NavigationStack {
-            List {
-                if store.bookmarks.isEmpty {
-                    Text("No saved words yet.")
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(store.bookmarks) { bm in
-                        Button {
-                            onSelectWord(bm.word)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(bm.word).font(.headline)
-                                if !bm.snippet.isEmpty {
-                                    Text(bm.snippet)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
+            VStack(spacing: 0) {
+                if !store.bookmarkCollections.isEmpty {
+                    collectionFilterBar
+                    Divider()
+                }
+                List {
+                    if store.bookmarks.isEmpty {
+                        Text(store.selectedBookmarkCollection == nil ? "No saved words yet." : "No bookmarks in this collection.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(store.bookmarks) { bm in
+                            Button {
+                                onSelectWord(bm.word)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Text(bm.word).font(.headline)
+                                        if !bm.collection.isEmpty {
+                                            Text(bm.collection)
+                                                .font(.caption2.weight(.medium))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                        Spacer(minLength: 4)
+                                    }
+                                    if !bm.note.isEmpty {
+                                        Text(bm.note)
+                                            .font(.caption)
+                                            .foregroundStyle(.primary.opacity(0.85))
+                                            .italic()
+                                            .lineLimit(2)
+                                    }
+                                    if !bm.snippet.isEmpty {
+                                        Text(bm.snippet)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(2)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .swipeActions(edge: .trailing) {
+                                Button("Delete", role: .destructive) {
+                                    Task { await store.deleteBookmark(bm) }
+                                }
+                                Button("Edit") {
+                                    editingBookmark = bm
+                                }
+                                .tint(.accentColor)
+                            }
+                            .contextMenu {
+                                Button {
+                                    editingBookmark = bm
+                                } label: {
+                                    Label("Edit Note & Collection", systemImage: "pencil")
+                                }
+                                Button(role: .destructive) {
+                                    Task { await store.deleteBookmark(bm) }
+                                } label: {
+                                    Label("Remove Bookmark", systemImage: "trash")
                                 }
                             }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -1334,6 +1440,128 @@ private struct BookmarksHistoryView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
+                }
+            }
+            .sheet(item: $editingBookmark) { bm in
+                BookmarkEditorSheet(store: store, bookmark: bm)
+            }
+        }
+    }
+
+    private var collectionFilterBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                collectionChip(title: "All", isSelected: store.selectedBookmarkCollection == nil) {
+                    Task { await store.selectBookmarkCollection(nil) }
+                }
+                ForEach(store.bookmarkCollections) { col in
+                    collectionChip(
+                        title: "\(col.name) (\(col.count))",
+                        isSelected: store.selectedBookmarkCollection == col.name
+                    ) {
+                        Task { await store.selectBookmarkCollection(col.name) }
+                    }
+                }
+                collectionChip(title: "Uncategorized", isSelected: store.selectedBookmarkCollection == "") {
+                    Task { await store.selectBookmarkCollection("") }
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+        }
+    }
+
+    private func collectionChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.system(size: 12, weight: isSelected ? .semibold : .medium))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(
+                    isSelected ? AnyShapeStyle(Color.accentColor.opacity(0.16)) : AnyShapeStyle(.quaternary.opacity(0.6)),
+                    in: Capsule()
+                )
+                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct BookmarkEditorSheet: View {
+    @Bindable var store: DictionaryStore
+    let bookmark: BookmarkItem
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var note: String
+    @State private var collection: String
+
+    init(store: DictionaryStore, bookmark: BookmarkItem) {
+        self.store = store
+        self.bookmark = bookmark
+        _note = State(initialValue: bookmark.note)
+        _collection = State(initialValue: bookmark.collection)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("Word") {
+                    Text(bookmark.word)
+                        .font(.headline)
+                    if !bookmark.snippet.isEmpty {
+                        Text(bookmark.snippet)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("Collection") {
+                    TextField("Collection (e.g. IELTS, Tech)", text: $collection)
+                        .accessibilityIdentifier("bookmark-collection-field")
+
+                    if !store.bookmarkCollections.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(store.bookmarkCollections) { col in
+                                    Button(col.name) {
+                                        collection = col.name
+                                    }
+                                    .font(.caption)
+                                    .buttonStyle(.bordered)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                }
+
+                Section("Note") {
+                    TextEditor(text: $note)
+                        .frame(minHeight: 90)
+                        .accessibilityIdentifier("bookmark-note-field")
+                }
+            }
+            .navigationTitle("Edit Bookmark")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        Task {
+                            await store.saveBookmark(
+                                word: bookmark.word,
+                                dictId: bookmark.dictId,
+                                snippet: bookmark.snippet,
+                                note: note,
+                                collection: collection
+                            )
+                            dismiss()
+                        }
+                    }
                 }
             }
         }

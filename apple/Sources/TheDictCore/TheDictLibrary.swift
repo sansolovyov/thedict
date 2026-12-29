@@ -9,6 +9,8 @@ public actor TheDictLibrary {
 
     private let handleBox: HandleBox
     private let decoder = JSONDecoder()
+    private let encoder = JSONEncoder()
+    public let dataDirectory: URL
 
     private var handle: OpaquePointer { handleBox.rawValue }
 
@@ -20,6 +22,7 @@ public actor TheDictLibrary {
             let msg = Self.consumeString(errPtr) ?? "Failed to open dictionary library"
             throw TheDictError(msg)
         }
+        self.dataDirectory = dataDirectory
         self.handleBox = HandleBox(rawValue: ptr)
     }
 
@@ -552,12 +555,25 @@ public actor TheDictLibrary {
         }
     }
 
-    public func listHistory(limit: UInt32 = 50) throws -> [HistoryItem] {
+    public func listHistory(
+        sort: HistorySortMode = .recent,
+        minCount: UInt32 = 0,
+        limit: UInt32 = 50
+    ) throws -> [HistoryItem] {
         let h = handle
         let json = try Self.callString { err in
-            thedict_list_history(h, limit, &err)
+            thedict_list_history_ex(h, sort.rawValue, minCount, limit, &err)
         }
         return try decode([HistoryItem].self, from: json)
+    }
+
+    public func deleteHistoryItem(normKey: String) throws {
+        let h = handle
+        try normKey.withCString { key in
+            try Self.callStatus { err in
+                thedict_delete_history_item(h, key, &err)
+            }
+        }
     }
 
     public func clearHistory() throws {
@@ -570,6 +586,29 @@ public actor TheDictLibrary {
     @discardableResult
     public func toggleBookmark(word: String, dictId: String = "", snippet: String = "") throws -> Bool {
         try Self.performToggleBookmark(handle: handleBox, word: word, dictId: dictId, snippet: snippet)
+    }
+
+    public func saveBookmark(
+        word: String,
+        dictId: String = "",
+        snippet: String = "",
+        note: String = "",
+        collection: String = ""
+    ) throws {
+        let h = handle
+        try word.withCString { w in
+            try dictId.withCString { d in
+                try snippet.withCString { s in
+                    try note.withCString { n in
+                        try collection.withCString { c in
+                            try Self.callStatus { err in
+                                thedict_save_bookmark(h, w, d, s, n, c, &err)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     nonisolated private static func performToggleBookmark(
@@ -592,12 +631,61 @@ public actor TheDictLibrary {
         return rc != 0
     }
 
-    public func listBookmarks(limit: UInt32 = 200) throws -> [BookmarkItem] {
+    public func listBookmarks(collection: String? = nil, limit: UInt32 = 200) throws -> [BookmarkItem] {
         let h = handle
-        let json = try Self.callString { err in
-            thedict_list_bookmarks(h, limit, &err)
+        let json: String
+        if let collection {
+            json = try collection.withCString { col in
+                try Self.callString { err in
+                    thedict_list_bookmarks_ex(h, col, limit, &err)
+                }
+            }
+        } else {
+            json = try Self.callString { err in
+                thedict_list_bookmarks_ex(h, nil, limit, &err)
+            }
         }
         return try decode([BookmarkItem].self, from: json)
+    }
+
+    public func listBookmarkCollections() throws -> [BookmarkCollectionInfo] {
+        let h = handle
+        let json = try Self.callString { err in
+            thedict_list_bookmark_collections(h, &err)
+        }
+        return try decode([BookmarkCollectionInfo].self, from: json)
+    }
+
+    // MARK: - Cross-Device Sync
+
+    public func exportSyncStateJSON(since: Int64 = 0) throws -> String {
+        let h = handle
+        return try Self.callString { err in
+            thedict_export_sync_state(h, since, &err)
+        }
+    }
+
+    public func exportSyncState(since: Int64 = 0) throws -> SyncPayload {
+        let json = try exportSyncStateJSON(since: since)
+        return try decode(SyncPayload.self, from: json)
+    }
+
+    public func mergeSyncStateJSON(_ json: String) throws -> SyncMergeSummary {
+        let h = handle
+        let res = try json.withCString { cJson in
+            try Self.callString { err in
+                thedict_merge_sync_state(h, cJson, &err)
+            }
+        }
+        return try decode(SyncMergeSummary.self, from: res)
+    }
+
+    public func mergeSyncState(_ payload: SyncPayload) throws -> SyncMergeSummary {
+        let data = try encoder.encode(payload)
+        guard let json = String(data: data, encoding: .utf8) else {
+            throw TheDictError("Failed to encode sync payload as UTF-8")
+        }
+        return try mergeSyncStateJSON(json)
     }
 
     // MARK: - FFI Helpers
