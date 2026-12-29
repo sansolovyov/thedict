@@ -6,10 +6,15 @@ import TheDictCore
 /// with macOS Dictionary.app's multi-dictionary switching and article browsing.
 public struct DictionaryRootView: View {
     @Bindable private var store: DictionaryStore
+    private let router: DeepLinkRouter
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     @State private var showDictionariesSheet = false
     @State private var showBookmarksSheet = false
     @State private var showAppearancePopover = false
+    @State private var showClipboardOnboarding = false
+    @State private var clipboardBannerWord: String?
+    @State private var lastPasteboardChangeCount: Int = -1
     @State private var showImporter = false
     @State private var importMode: ImportPickerMode = .file
     @State private var pendingImportMode: ImportPickerMode?
@@ -29,8 +34,9 @@ public struct DictionaryRootView: View {
         }
     }
 
-    public init(store: DictionaryStore) {
+    public init(store: DictionaryStore, router: DeepLinkRouter = .shared) {
         self.store = store
+        self.router = router
     }
 
     private var enabledDictionaries: [DictionaryInfo] {
@@ -41,6 +47,9 @@ public struct DictionaryRootView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 searchHeader
+                #if os(iOS)
+                clipboardLookupBanner
+                #endif
                 activeDictionaryFilterBar
                 searchModeBar
                 quickJumpBar
@@ -58,6 +67,20 @@ public struct DictionaryRootView: View {
             .task {
                 store.systemColorScheme = colorScheme
                 await store.loadInitialState()
+                await drainPendingDeepLink()
+                #if os(iOS)
+                checkClipboardOnForeground()
+                #endif
+            }
+            .onChange(of: router.pendingRequest) { _, _ in
+                Task { await drainPendingDeepLink() }
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                #if os(iOS)
+                if newPhase == .active {
+                    checkClipboardOnForeground()
+                }
+                #endif
             }
             .onChange(of: colorScheme) { _, newScheme in
                 Task { await store.updateSystemColorScheme(newScheme) }
@@ -78,9 +101,20 @@ public struct DictionaryRootView: View {
                     onRequestImportFolder: {
                         pendingImportMode = .folder
                         showDictionariesSheet = false
+                    },
+                    onRequestClipboardGuide: {
+                        showDictionariesSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            showClipboardOnboarding = true
+                        }
                     }
                 )
             }
+            #if os(iOS)
+            .sheet(isPresented: $showClipboardOnboarding) {
+                ClipboardOnboardingSheet(store: store)
+            }
+            #endif
             .sheet(isPresented: $showBookmarksSheet) {
                 BookmarksHistoryView(store: store, onSelectWord: { word in
                     showBookmarksSheet = false
@@ -166,6 +200,19 @@ public struct DictionaryRootView: View {
                     .buttonStyle(.plain)
                     .accessibilityLabel("Clear Search")
                     .accessibilityIdentifier("clear-search-button")
+                } else {
+                    #if os(iOS)
+                    SystemPasteButton { pasted in
+                        let cleaned = ClipboardSanitizer.extractLookupWord(from: pasted)
+                            ?? pasted.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !cleaned.isEmpty else { return }
+                        clipboardBannerWord = nil
+                        searchFocused = false
+                        store.query = cleaned
+                        Task { await store.openWord(cleaned) }
+                    }
+                    .frame(width: 28, height: 28)
+                    #endif
                 }
 
                 if enabledDictionaries.count >= 2 || !store.groups.isEmpty || !store.selectedScope.isAll {
@@ -303,16 +350,17 @@ public struct DictionaryRootView: View {
         .accessibilityIdentifier("dictionary-filter-menu")
     }
 
-    private var activeFilterChipContent: (icon: String, title: String)? {
-        switch store.selectedScope {
+    private var activeFilterChipContent: (icon: String, title: String, isTemporary: Bool)? {
+        let isTemporary = store.temporaryScopeOverride != nil
+        switch store.effectiveLookupScope {
         case .all:
             return nil
         case .group(let groupId):
             guard let group = store.groups.first(where: { $0.id == groupId }) else { return nil }
-            return (group.resolvedIcon, group.name)
+            return (group.resolvedIcon, group.name, isTemporary)
         case .dictionary(let dictId):
             guard let dict = store.dictionaries.first(where: { $0.id == dictId }) else { return nil }
-            return ("line.3.horizontal.decrease", dict.shortTitle)
+            return ("line.3.horizontal.decrease", dict.shortTitle, isTemporary)
         }
     }
 
@@ -327,7 +375,13 @@ public struct DictionaryRootView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
                     Button {
-                        Task { await store.selectScope(.all) }
+                        Task {
+                            if chip.isTemporary {
+                                await store.clearTemporaryScopeOverride()
+                            } else {
+                                await store.selectScope(.all)
+                            }
+                        }
                     } label: {
                         Image(systemName: "xmark.circle.fill")
                             .font(.system(size: 14))
@@ -347,6 +401,95 @@ public struct DictionaryRootView: View {
             .padding(.bottom, 8)
         }
     }
+
+    private func drainPendingDeepLink() async {
+        guard let request = router.consumePending() else { return }
+        clipboardBannerWord = nil
+        if request.word.isEmpty {
+            await store.handleDeepLink(request)
+            searchFocused = true
+        } else {
+            searchFocused = false
+            await store.handleDeepLink(request)
+        }
+    }
+
+    #if os(iOS)
+    @ViewBuilder
+    private var clipboardLookupBanner: some View {
+        if let word = clipboardBannerWord {
+            HStack(spacing: 8) {
+                Button {
+                    clipboardBannerWord = nil
+                    searchFocused = false
+                    store.query = word
+                    Task { await store.openWord(word) }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "doc.on.clipboard")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("Look up “\(word)”")
+                            .font(.system(size: 13, weight: .medium))
+                            .lineLimit(1)
+                    }
+                    .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("clipboard-banner-lookup")
+
+                Spacer(minLength: 4)
+
+                Button {
+                    clipboardBannerWord = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Dismiss Clipboard Suggestion")
+                .accessibilityIdentifier("clipboard-banner-dismiss")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 7)
+            .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .padding(.horizontal, 14)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func checkClipboardOnForeground() {
+        let mode = store.clipboardAutoLookupMode
+        guard mode != .off else { return }
+
+        let pb = UIPasteboard.general
+        let currentCount = pb.changeCount
+        guard currentCount != lastPasteboardChangeCount else { return }
+        lastPasteboardChangeCount = currentCount
+
+        guard pb.hasStrings else { return }
+        guard let candidate = ClipboardSanitizer.extractLookupWord(from: pb.string) else { return }
+
+        // Avoid re-suggesting the word already on screen
+        if let current = store.currentLookup?.query,
+           current.caseInsensitiveCompare(candidate) == .orderedSame {
+            return
+        }
+
+        switch mode {
+        case .off:
+            break
+        case .banner:
+            clipboardBannerWord = candidate
+        case .autoOpen:
+            clipboardBannerWord = nil
+            searchFocused = false
+            store.query = candidate
+            Task { await store.openWord(candidate) }
+        }
+    }
+    #endif
 
     @ViewBuilder
     private var searchModeBar: some View {
@@ -793,6 +936,7 @@ private struct DictionariesManagerView: View {
     @Bindable var store: DictionaryStore
     let onRequestImportFile: () -> Void
     let onRequestImportFolder: () -> Void
+    let onRequestClipboardGuide: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var editingGroup: GroupEditorTarget?
 
@@ -863,6 +1007,37 @@ private struct DictionariesManagerView: View {
                         } else {
                             dictionaryRows
                         }
+
+                        #if os(iOS)
+                        Section {
+                            Picker("On App Open", selection: Binding(
+                                get: { store.clipboardAutoLookupMode },
+                                set: { newMode in
+                                    let wasOff = store.clipboardAutoLookupMode == .off
+                                    store.clipboardAutoLookupMode = newMode
+                                    if wasOff && newMode != .off && !store.hasSeenClipboardOnboarding {
+                                        onRequestClipboardGuide()
+                                    }
+                                }
+                            )) {
+                                ForEach(ClipboardAutoLookupMode.allCases, id: \.self) { mode in
+                                    Text(mode.label).tag(mode)
+                                }
+                            }
+                            .accessibilityIdentifier("settings-clipboard-mode-picker")
+
+                            Button {
+                                onRequestClipboardGuide()
+                            } label: {
+                                Label("Remove iOS Paste Popup…", systemImage: "doc.on.clipboard")
+                            }
+                            .accessibilityIdentifier("paste-onboarding-button")
+                        } header: {
+                            Text("Clipboard & Quick Lookup")
+                        } footer: {
+                            Text(store.clipboardAutoLookupMode.summary)
+                        }
+                        #endif
                     }
                 }
             }

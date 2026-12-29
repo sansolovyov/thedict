@@ -17,6 +17,9 @@ public final class DictionaryStore {
     public private(set) var isAutoFullTextFallback = false
     public private(set) var isBuildingFullTextIndex = false
     public private(set) var indexingProgress: FullTextIndexingProgress?
+    /// Temporary scope override applied by a deep link (e.g. `thedict://lookup?word=...&dict=...`).
+    /// Does not overwrite the user's persisted `selectedScope`.
+    public private(set) var temporaryScopeOverride: SearchScope?
     public var errorMessage: String?
 
     public var query: String = ""
@@ -29,6 +32,25 @@ public final class DictionaryStore {
             } else {
                 userDefaults.removeObject(forKey: Self.selectedScopeKey)
             }
+        }
+    }
+
+    /// Effective scope for the currently displayed lookup (temporary deep-link override takes precedence).
+    public var effectiveLookupScope: SearchScope {
+        temporaryScopeOverride ?? selectedScope
+    }
+
+    /// iOS clipboard auto-detection mode when returning to foreground.
+    public var clipboardAutoLookupMode: ClipboardAutoLookupMode {
+        didSet {
+            userDefaults.set(clipboardAutoLookupMode.rawValue, forKey: Self.clipboardAutoLookupModeKey)
+        }
+    }
+
+    /// Tracks whether the user has already seen the iOS paste-permission onboarding guide.
+    public var hasSeenClipboardOnboarding: Bool {
+        didSet {
+            userDefaults.set(hasSeenClipboardOnboarding, forKey: Self.hasSeenClipboardOnboardingKey)
         }
     }
 
@@ -74,11 +96,20 @@ public final class DictionaryStore {
     private static let themePreferenceKey = "thedict.themePreference"
     private static let fontScaleKey = "thedict.fontScale"
     private static let selectedScopeKey = "thedict.selectedScope"
+    private static let clipboardAutoLookupModeKey = "thedict.clipboardAutoLookupMode"
+    private static let hasSeenClipboardOnboardingKey = "thedict.hasSeenClipboardOnboarding"
 
     public init(library: TheDictLibrary, userDefaults: UserDefaults = .standard) {
         self.library = library
         self.userDefaults = userDefaults
         self.selectedScope = SearchScope(rawFilter: userDefaults.string(forKey: Self.selectedScopeKey))
+        if let rawClip = userDefaults.string(forKey: Self.clipboardAutoLookupModeKey),
+           let clipMode = ClipboardAutoLookupMode(rawValue: rawClip) {
+            self.clipboardAutoLookupMode = clipMode
+        } else {
+            self.clipboardAutoLookupMode = .off
+        }
+        self.hasSeenClipboardOnboarding = userDefaults.bool(forKey: Self.hasSeenClipboardOnboardingKey)
         if let rawPref = userDefaults.string(forKey: Self.themePreferenceKey),
            let pref = ThemePreference(rawValue: rawPref) {
             self.themePreference = pref
@@ -253,6 +284,7 @@ public final class DictionaryStore {
     }
 
     public func selectScope(_ scope: SearchScope) async {
+        temporaryScopeOverride = nil
         selectedScope = scope
         if let active = currentLookup?.query, !active.isEmpty {
             await openWord(active, pushHistory: false)
@@ -262,13 +294,33 @@ public final class DictionaryStore {
         }
     }
 
+    public func clearTemporaryScopeOverride() async {
+        guard temporaryScopeOverride != nil else { return }
+        temporaryScopeOverride = nil
+        if let active = currentLookup?.query, !active.isEmpty {
+            await openWord(active, pushHistory: false)
+        }
+    }
+
     public func selectDictionaryFilter(_ dictId: String?) async {
         await selectScope(dictId.map(SearchScope.dictionary) ?? .all)
     }
 
-    public func openWord(_ word: String, pushHistory: Bool = true) async {
+    public func openWord(
+        _ word: String,
+        pushHistory: Bool = true,
+        scopeOverride: SearchScope? = nil
+    ) async {
         let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        if let scopeOverride {
+            temporaryScopeOverride = scopeOverride
+        } else if pushHistory {
+            temporaryScopeOverride = nil
+        }
+
+        let effectiveScope = temporaryScopeOverride ?? selectedScope
 
         let isSameWord = currentLookup?.query.caseInsensitiveCompare(trimmed) == .orderedSame
         if pushHistory, let prev = currentLookup?.query, !isSameWord {
@@ -281,19 +333,95 @@ public final class DictionaryStore {
         do {
             let res = try await library.lookup(
                 query: trimmed,
-                scope: selectedScope,
+                scope: effectiveScope,
                 theme: effectiveTheme,
                 fontScale: fontScale
             )
             currentLookup = res
             if res.found {
                 let historyWord = res.resolvedLemmas.isEmpty ? trimmed : (res.entries.first?.headword ?? trimmed)
-                try? await library.addHistory(word: historyWord, dictId: selectedScope.dictId ?? "")
+                try? await library.addHistory(word: historyWord, dictId: effectiveScope.dictId ?? "")
                 history = (try? await library.listHistory(limit: 50)) ?? history
             }
         } catch {
             errorMessage = error.localizedDescription
         }
+    }
+
+    /// Resolve a `scope` or `dict` parameter from a `thedict://` deep link against loaded dictionaries/groups.
+    public func resolveDeepLinkScope(scopeFilter: String?, dictFilter: String?) -> SearchScope? {
+        if let scopeFilter, !scopeFilter.isEmpty {
+            if scopeFilter.caseInsensitiveCompare("all") == .orderedSame {
+                return .all
+            }
+            if scopeFilter.lowercased().hasPrefix("group:") {
+                let rawGroup = String(scopeFilter.dropFirst("group:".count))
+                if let group = groups.first(where: { $0.id == rawGroup }) ??
+                    groups.first(where: { $0.name.caseInsensitiveCompare(rawGroup) == .orderedSame }) {
+                    return .group(group.id)
+                }
+                return nil
+            }
+            if let dict = matchDictionary(identifierOrTitle: scopeFilter) {
+                return .dictionary(dict.id)
+            }
+            return nil
+        }
+
+        if let dictFilter, !dictFilter.isEmpty {
+            if dictFilter.caseInsensitiveCompare("all") == .orderedSame {
+                return .all
+            }
+            if let dict = matchDictionary(identifierOrTitle: dictFilter) {
+                return .dictionary(dict.id)
+            }
+        }
+        return nil
+    }
+
+    private func matchDictionary(identifierOrTitle query: String) -> DictionaryInfo? {
+        if let exactId = dictionaries.first(where: { $0.id == query }) {
+            return exactId
+        }
+        if let shortMatch = dictionaries.first(where: { $0.shortTitle.caseInsensitiveCompare(query) == .orderedSame }) {
+            return shortMatch
+        }
+        return dictionaries.first(where: { $0.title.caseInsensitiveCompare(query) == .orderedSame })
+    }
+
+    /// Handle an incoming `thedict://` URL or macOS Service lookup request.
+    public func handleDeepLink(_ request: DeepLinkRequest) async {
+        let resolvedScope = resolveDeepLinkScope(
+            scopeFilter: request.scopeFilter,
+            dictFilter: request.dictFilter
+        )
+        if request.persistScope, let resolvedScope {
+            selectedScope = resolvedScope
+            temporaryScopeOverride = nil
+        }
+
+        let trimmed = request.word.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            closeArticle()
+            updateQuery("")
+            return
+        }
+
+        if request.mode == .fullText {
+            temporaryScopeOverride = nil
+            if let resolvedScope, !request.persistScope {
+                selectedScope = resolvedScope
+            }
+            closeArticle()
+            searchMode = .fullText
+            updateQuery(trimmed)
+            return
+        }
+
+        searchMode = .headwords
+        query = trimmed
+        let overrideScope = request.persistScope ? nil : resolvedScope
+        await openWord(trimmed, pushHistory: true, scopeOverride: overrideScope)
     }
 
     public func openHit(_ hit: SearchHit) async {
@@ -343,6 +471,7 @@ public final class DictionaryStore {
 
     public func closeArticle() {
         currentLookup = nil
+        temporaryScopeOverride = nil
         collapsedDictIds.removeAll()
         backStack.removeAll()
     }

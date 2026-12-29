@@ -11,6 +11,7 @@ let package = Package(
         .library(name: "TheDictCore", targets: ["TheDictCore"]),
         .library(name: "TheDictUI", targets: ["TheDictUI"]),
         .library(name: "TheDictApp", targets: ["TheDictApp"]),
+        .library(name: "TheDictShareExtension", targets: ["TheDictShareExtension"]),
         .executable(name: "TheDictMac", targets: ["TheDictMac"]),
     ],
     targets: [
@@ -32,6 +33,10 @@ let package = Package(
         .target(
             name: "TheDictApp",
             dependencies: ["TheDictUI"]
+        ),
+        .target(
+            name: "TheDictShareExtension",
+            dependencies: []
         ),
         .executableTarget(
             name: "TheDictMac",

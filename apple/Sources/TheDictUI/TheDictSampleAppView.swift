@@ -5,18 +5,24 @@ import TheDictCore
 public struct TheDictSampleAppView: View {
     @State private var store: DictionaryStore?
     @State private var initError: String?
+    private let router: DeepLinkRouter
 
-    public init() {}
+    public init(router: DeepLinkRouter = .shared) {
+        self.router = router
+    }
 
     public var body: some View {
         Group {
             if let store {
-                DictionaryRootView(store: store)
+                DictionaryRootView(store: store, router: router)
             } else if let initError {
                 ContentUnavailableView("Failed to Open Library", systemImage: "exclamationmark.triangle", description: Text(initError))
             } else {
                 ProgressView()
             }
+        }
+        .onOpenURL { url in
+            _ = router.handle(url)
         }
         .task {
             guard store == nil else { return }

@@ -59,6 +59,38 @@ cat <<'EOF' > "$APP_BUNDLE/Contents/Info.plist"
     <true/>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
+    <key>CFBundleURLTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>CFBundleURLName</key>
+            <string>org.thedict.TheDict.url</string>
+            <key>CFBundleURLSchemes</key>
+            <array>
+                <string>thedict</string>
+            </array>
+        </dict>
+    </array>
+    <key>NSServices</key>
+    <array>
+        <dict>
+            <key>NSMenuItem</key>
+            <dict>
+                <key>default</key>
+                <string>Look Up in thedict</string>
+            </dict>
+            <key>NSMessage</key>
+            <string>lookupSelection</string>
+            <key>NSPortName</key>
+            <string>TheDict</string>
+            <key>NSSendTypes</key>
+            <array>
+                <string>NSStringPboardType</string>
+                <string>public.utf8-plain-text</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 EOF

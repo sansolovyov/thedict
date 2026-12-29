@@ -423,26 +423,68 @@ sim ui appearance light >/dev/null
 sleep 0.5
 
 # ------------------------------------------------------------------------------
-# Flow 5: Dictionary management & zero crashes
+# Flow 5: System integration (thedict:// URL scheme, temporary dict scope, Paste UX)
 # ------------------------------------------------------------------------------
-log "Flow 5: Dictionary management & crash check"
+log "Flow 5: System integration (thedict:// deep link, temp dict scope, Paste UX)"
 SNAP="$(snap)"
 tap_by_substr "$SNAP" "back-button" "Back to home screen"
 SNAP="$(wait_for_text "dictionaries-button" 10 "home header visible")"
+assert_contains "$SNAP" "paste-lookup-button" "Zero-prompt UIPasteControl button visible in empty search bar"
+
+# 5a. Deep link lookup: thedict://lookup?word=orchard
+sim openurl "thedict://lookup?word=orchard" >/dev/null
+SNAP="$(wait_for_text "grove of fruit trees" 15 "thedict://lookup?word=orchard opened orchard article")"
+shot "07-deeplink-orchard.png"
+
+# 5b. Deep link with temporary &dict=Beta%20Reference override
+sim openurl "thedict://lookup?word=apple&dict=Beta%20Reference" >/dev/null
+SNAP="$(wait_for_text "Malus domestica" 15 "thedict://lookup?word=apple&dict=Beta Reference opened Beta article")"
+assert_contains "$SNAP" "clear-dictionary-filter" "Temporary dict scope chip visible"
+assert_not_contains "$SNAP" "crisp orchard fruit" "Alpha Lexicon excluded under temporary Beta scope"
+shot "08-deeplink-temp-scope.png"
+
+# Clearing temporary scope restores All dictionaries
+tap_by_substr "$SNAP" "clear-dictionary-filter" "Clear temporary dict scope chip"
+SNAP="$(wait_for_text "crisp orchard fruit" 15 "Clearing temporary scope restored Alpha Lexicon")"
+assert_contains "$SNAP" "Malus domestica" "Beta Reference still shown under All"
+
+# Return to home screen & open Dictionaries -> Paste onboarding guide
+tap_by_substr "$SNAP" "back-button" "Back to previous article"
+sleep 0.5
+SNAP="$(snap)"
+tap_by_substr "$SNAP" "clear-search-button" "Clear Search to return home"
+SNAP="$(wait_for_text "dictionaries-button" 10 "home header visible before Dictionaries sheet")"
+
+# ------------------------------------------------------------------------------
+# Flow 6: Dictionary management, Paste Onboarding sheet & zero crashes
+# ------------------------------------------------------------------------------
+log "Flow 6: Dictionary management, Paste Onboarding sheet & crash check"
 tap_by_substr "$SNAP" "dictionaries-button" "Dictionaries button"
 SNAP="$(wait_for_text "Alpha Lexicon" 10 "Dictionaries sheet opened")"
 assert_contains "$SNAP" "Beta Reference" "Beta Reference listed in Dictionaries sheet"
 assert_contains "$SNAP" "Dict + Theme" "Concise Styling picker label shown"
-shot "07-dictionaries-sheet.png"
+assert_contains "$SNAP" "paste-onboarding-button" "Remove iOS Paste Popup button listed"
+shot "09-dictionaries-sheet.png"
 
-# Toggle Beta Reference off
+# Open Paste Onboarding sheet and verify Settings button & instructions
+tap_by_substr "$SNAP" "paste-onboarding-button" "Remove iOS Paste Popup button"
+SNAP="$(wait_for_text "open-ios-settings-button" 10 "Clipboard onboarding sheet opened")"
+assert_contains "$SNAP" "Paste from Other Apps" "Paste from Other Apps instruction shown"
+assert_contains "$SNAP" "open-ios-settings-button" "Open iOS Settings button visible"
+shot "10-paste-onboarding.png"
+tap_by_substr "$SNAP" '"Done"' "Close onboarding sheet"
+SNAP="$(wait_for_text "dictionaries-button" 10 "returned to main view after onboarding")"
+
+# Re-open Dictionaries and toggle Beta Reference off
+tap_by_substr "$SNAP" "dictionaries-button" "Dictionaries button"
+SNAP="$(wait_for_text "Beta Reference" 10 "Dictionaries sheet reopened")"
 tap_by_substr "$SNAP" "Beta Reference" "Beta Reference toggle"
 sleep 0.5
 SNAP="$(snap)"
 tap_by_substr "$SNAP" '"Done"' "Done button"
 SNAP="$(wait_for_text "dictionaries-button" 10 "returned to main view after closing Dictionaries")"
 assert_not_contains "$SNAP" "dictionary-filter-menu" "Filter menu hidden when fewer than 2 dictionaries enabled"
-shot "08-after-toggle-dict.png"
+shot "11-after-toggle-dict.png"
 
 # Check logs for crashes
 log "Checking x86sim logs for crashes..."
@@ -454,4 +496,4 @@ if grep -Eqi "EXC_BAD_ACCESS|EXC_CRASH|Fatal error|Termination Reason:|Crash Rep
 fi
 echo "    [OK] Zero crashes in x86sim logs for $BUNDLE_ID"
 
-log "ALL 5 iOS UI TEST FLOWS PASSED! Screenshots saved in: $OUT_DIR"
+log "ALL 6 iOS UI TEST FLOWS PASSED! Screenshots saved in: $OUT_DIR"
