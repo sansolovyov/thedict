@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const sqlite = @import("sqlite.zig");
 const compress = @import("compress.zig");
 const text = @import("text.zig");
+const fs_util = @import("fs_util.zig");
 
 pub const SCHEMA_VERSION = "1";
 
@@ -16,6 +17,7 @@ pub const MatchTier = enum(u8) {
     prefix = 1,
     substring = 2,
     fuzzy = 3,
+    wildcard = 4,
 };
 
 pub const DictMeta = struct {
@@ -481,7 +483,7 @@ pub const Reader = struct {
         var seen_ids = std.AutoHashMap(i64, void).init(self.allocator);
         defer seen_ids.deinit();
 
-        const q_cp_len = utf8CodepointCount(norm_query);
+        const q_cp_len = text.utf8CodepointCount(norm_query);
 
         // Tier A: Substring match (FTS5 trigram phrase when available and len >= 3, else instr())
         if (self.has_fts and q_cp_len >= 3) {
@@ -652,6 +654,247 @@ pub const Reader = struct {
         return try hits.toOwnedSlice(self.allocator);
     }
 
+    const WildcardCandidate = struct {
+        id: i64,
+        norm_key: []u8,
+        cp_len: usize,
+        kind: HeadwordKind,
+    };
+
+    fn wildcardCandidateLessThan(_: void, a: WildcardCandidate, b: WildcardCandidate) bool {
+        if (a.kind != b.kind) return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+        if (a.cp_len != b.cp_len) return a.cp_len < b.cp_len;
+        const cmp = std.mem.order(u8, a.norm_key, b.norm_key);
+        if (cmp != .eq) return cmp == .lt;
+        return a.id < b.id;
+    }
+
+    fn compactWildcardCandidates(
+        allocator: Allocator,
+        candidates: *std.ArrayList(WildcardCandidate),
+        keep_count: usize,
+    ) void {
+        if (candidates.items.len <= keep_count) return;
+        std.mem.sort(WildcardCandidate, candidates.items, {}, wildcardCandidateLessThan);
+        for (candidates.items[keep_count..]) |c| allocator.free(c.norm_key);
+        candidates.shrinkRetainingCapacity(keep_count);
+    }
+
+    /// Wildcard search (`*` = 0+ codepoints, `?` = 1 Unicode codepoint) using a 3-tier SQLite plan:
+    /// - Path A: leading literal prefix -> covering-index range scan + `GLOB`
+    /// - Path B: leading wildcard with >=3-char literal segment + FTS5 -> FTS5 trigram pre-filter + `GLOB`
+    /// - Path C: leading wildcard without 3+ literal or no FTS5 -> covering-index scan + `length()` short-circuit
+    /// Uses two-phase lookup: filters on covering index `(norm_key, kind, id)` first, then fetches
+    /// `display_key`, `article_id`, and `snippet` by PK only for the final `<= limit` winners.
+    pub fn searchWildcard(self: *Reader, norm_query: []const u8, limit: u32) ![]SearchHit {
+        if (norm_query.len == 0 or limit == 0) return &.{};
+
+        var pat = (try text.parseWildcardPattern(self.allocator, norm_query)) orelse return &.{};
+        defer pat.deinit(self.allocator);
+
+        var candidates: std.ArrayList(WildcardCandidate) = .empty;
+        defer {
+            for (candidates.items) |c| self.allocator.free(c.norm_key);
+            candidates.deinit(self.allocator);
+        }
+
+        const keep_count: usize = @max(@as(usize, limit) * 2, 64);
+        const compact_threshold: usize = keep_count * 4;
+        const budget_ms: i64 = 150;
+        const start_ms = fs_util.monotonicMillis();
+        const min_len_i64: i64 = @intCast(pat.min_cp_len);
+
+        if (pat.leading_literal.len > 0) {
+            // Path A: index range scan on leading literal prefix + GLOB
+            const upper_opt = try text.prefixUpperBound(self.allocator, pat.leading_literal);
+            defer if (upper_opt) |u| self.allocator.free(u);
+
+            const sql = if (upper_opt != null)
+                if (pat.has_star)
+                    \\SELECT id, norm_key, kind
+                    \\FROM headwords
+                    \\WHERE norm_key >= ?1 AND norm_key < ?2
+                    \\  AND length(norm_key) >= ?3
+                    \\  AND norm_key GLOB ?4;
+                else
+                    \\SELECT id, norm_key, kind
+                    \\FROM headwords
+                    \\WHERE norm_key >= ?1 AND norm_key < ?2
+                    \\  AND length(norm_key) = ?3
+                    \\  AND norm_key GLOB ?4;
+            else if (pat.has_star)
+                \\SELECT id, norm_key, kind
+                \\FROM headwords
+                \\WHERE norm_key >= ?1
+                \\  AND length(norm_key) >= ?2
+                \\  AND norm_key GLOB ?3;
+            else
+                \\SELECT id, norm_key, kind
+                \\FROM headwords
+                \\WHERE norm_key >= ?1
+                \\  AND length(norm_key) = ?2
+                \\  AND norm_key GLOB ?3;
+            ;
+
+            var stmt = try self.db.prepare(sql);
+            defer stmt.deinit();
+            try stmt.bindText(1, pat.leading_literal);
+            if (upper_opt) |u| {
+                try stmt.bindText(2, u);
+                try stmt.bindInt64(3, min_len_i64);
+                try stmt.bindText(4, pat.glob_pattern);
+            } else {
+                try stmt.bindInt64(2, min_len_i64);
+                try stmt.bindText(3, pat.glob_pattern);
+            }
+
+            try collectWildcardCandidates(
+                self.allocator,
+                &stmt,
+                &candidates,
+                keep_count,
+                compact_threshold,
+                start_ms,
+                budget_ms,
+            );
+        } else if (self.has_fts and pat.best_segments.len > 0) {
+            // Path B: FTS5 trigram AND pre-filter on >=3-codepoint literal segments + GLOB
+            const fts_query = try buildFtsAndQuery(self.allocator, pat.best_segments);
+            defer self.allocator.free(fts_query);
+
+            const sql = if (pat.has_star)
+                \\SELECT h.id, h.norm_key, h.kind
+                \\FROM headwords_fts f
+                \\JOIN headwords h ON h.id = f.rowid
+                \\WHERE headwords_fts MATCH ?1
+                \\  AND length(h.norm_key) >= ?2
+                \\  AND h.norm_key GLOB ?3;
+            else
+                \\SELECT h.id, h.norm_key, h.kind
+                \\FROM headwords_fts f
+                \\JOIN headwords h ON h.id = f.rowid
+                \\WHERE headwords_fts MATCH ?1
+                \\  AND length(h.norm_key) = ?2
+                \\  AND h.norm_key GLOB ?3;
+            ;
+
+            var stmt = try self.db.prepare(sql);
+            defer stmt.deinit();
+            try stmt.bindText(1, fts_query);
+            try stmt.bindInt64(2, min_len_i64);
+            try stmt.bindText(3, pat.glob_pattern);
+
+            try collectWildcardCandidates(
+                self.allocator,
+                &stmt,
+                &candidates,
+                keep_count,
+                compact_threshold,
+                start_ms,
+                budget_ms,
+            );
+        } else {
+            // Path C: covering-index scan on idx_headwords_norm with length() short-circuit
+            const sql = if (pat.has_star)
+                \\SELECT id, norm_key, kind
+                \\FROM headwords
+                \\WHERE length(norm_key) >= ?1
+                \\  AND norm_key GLOB ?2;
+            else
+                \\SELECT id, norm_key, kind
+                \\FROM headwords
+                \\WHERE length(norm_key) = ?1
+                \\  AND norm_key GLOB ?2;
+            ;
+
+            var stmt = try self.db.prepare(sql);
+            defer stmt.deinit();
+            try stmt.bindInt64(1, min_len_i64);
+            try stmt.bindText(2, pat.glob_pattern);
+
+            try collectWildcardCandidates(
+                self.allocator,
+                &stmt,
+                &candidates,
+                keep_count,
+                compact_threshold,
+                start_ms,
+                budget_ms,
+            );
+        }
+
+        if (candidates.items.len == 0) return &.{};
+
+        std.mem.sort(WildcardCandidate, candidates.items, {}, wildcardCandidateLessThan);
+        const top_n = @min(candidates.items.len, limit);
+
+        var hits: std.ArrayList(SearchHit) = .empty;
+        errdefer {
+            for (hits.items) |*h| h.deinit(self.allocator);
+            hits.deinit(self.allocator);
+        }
+        try hits.ensureTotalCapacity(self.allocator, top_n);
+
+        // Phase 2: fetch display_key, article_id, snippet by PK for final winners only
+        var fetch_stmt = try self.db.prepare(
+            \\SELECT h.display_key, h.norm_key, h.article_id, a.snippet, h.kind
+            \\FROM headwords h
+            \\JOIN articles a ON a.id = h.article_id
+            \\WHERE h.id = ?1;
+        );
+        defer fetch_stmt.deinit();
+
+        for (candidates.items[0..top_n]) |cand| {
+            fetch_stmt.reset();
+            try fetch_stmt.bindInt64(1, cand.id);
+            if (try fetch_stmt.step()) {
+                hits.appendAssumeCapacity(.{
+                    .word = try self.allocator.dupe(u8, fetch_stmt.columnText(0)),
+                    .norm_key = try self.allocator.dupe(u8, fetch_stmt.columnText(1)),
+                    .article_id = fetch_stmt.columnInt64(2),
+                    .snippet = try self.allocator.dupe(u8, fetch_stmt.columnText(3)),
+                    .exact = false,
+                    .kind = if (fetch_stmt.columnInt(4) == 0) .primary else .alias,
+                    .match_tier = .wildcard,
+                });
+            }
+        }
+
+        return try hits.toOwnedSlice(self.allocator);
+    }
+
+    fn collectWildcardCandidates(
+        allocator: Allocator,
+        stmt: *sqlite.Stmt,
+        candidates: *std.ArrayList(WildcardCandidate),
+        keep_count: usize,
+        compact_threshold: usize,
+        start_ms: i64,
+        budget_ms: i64,
+    ) !void {
+        var matched: usize = 0;
+        while (try stmt.step()) {
+            const id = stmt.columnInt64(0);
+            const norm = stmt.columnText(1);
+            const kind: HeadwordKind = if (stmt.columnInt(2) == 0) .primary else .alias;
+
+            try candidates.append(allocator, .{
+                .id = id,
+                .norm_key = try allocator.dupe(u8, norm),
+                .cp_len = text.utf8CodepointCount(norm),
+                .kind = kind,
+            });
+            matched += 1;
+
+            if (candidates.items.len >= compact_threshold) {
+                compactWildcardCandidates(allocator, candidates, keep_count);
+            }
+            if ((matched & 1023) == 0 and fs_util.monotonicMillis() - start_ms >= budget_ms) {
+                break;
+            }
+        }
+    }
+
     /// Look up exact matches for `norm_key` (deduplicated by `article_id`).
     pub fn lookupExact(self: *Reader, norm_key: []const u8) ![]SearchHit {
         if (norm_key.len == 0) return &.{};
@@ -764,17 +1007,6 @@ pub const Reader = struct {
     }
 };
 
-fn utf8CodepointCount(s: []const u8) usize {
-    var count: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        i += @min(n, s.len - i);
-        count += 1;
-    }
-    return count;
-}
-
 fn buildFtsPhrase(allocator: Allocator, s: []const u8) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -784,6 +1016,21 @@ fn buildFtsPhrase(allocator: Allocator, s: []const u8) ![]u8 {
         try out.append(allocator, c);
     }
     try out.append(allocator, '"');
+    return try out.toOwnedSlice(allocator);
+}
+
+fn buildFtsAndQuery(allocator: Allocator, segments: []const []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (segments, 0..) |seg, idx| {
+        if (idx > 0) try out.append(allocator, ' ');
+        try out.append(allocator, '"');
+        for (seg) |c| {
+            if (c == '"') try out.append(allocator, '"');
+            try out.append(allocator, c);
+        }
+        try out.append(allocator, '"');
+    }
     return try out.toOwnedSlice(allocator);
 }
 
@@ -989,4 +1236,158 @@ test "dict_db FTS5 fallback finds substring and fuzzy typo matches" {
     try std.testing.expectEqualStrings("Serendipity", fuzzy_hits[0].word);
     try std.testing.expectEqual(MatchTier.fuzzy, fuzzy_hits[0].match_tier);
     try std.testing.expectEqual(@as(u8, 1), fuzzy_hits[0].fuzzy_dist);
+}
+
+test "dict_db searchWildcard covers prefix, FTS5, covering-index, UTF-8 Cyrillic, and edge cases" {
+    const gpa = std.testing.allocator;
+    const tmp_path = "/tmp/thedict_wildcard_test.thedict";
+    defer fs_util.removeFile(gpa, tmp_path);
+
+    {
+        var w = try Writer.create(gpa, tmp_path);
+        defer w.deinit();
+
+        const words = [_]struct { hw: []const u8, kind: HeadwordKind }{
+            .{ .hw = "foobar", .kind = .primary },
+            .{ .hw = "fooxxxbar", .kind = .primary },
+            .{ .hw = "foobaz", .kind = .primary },
+            .{ .hw = "action", .kind = .primary },
+            .{ .hw = "nation", .kind = .primary },
+            .{ .hw = "serendipity", .kind = .primary },
+            .{ .hw = "cat", .kind = .primary },
+            .{ .hw = "bat", .kind = .primary },
+            .{ .hw = "hat", .kind = .alias },
+            .{ .hw = "at", .kind = .primary },
+            .{ .hw = "crane", .kind = .primary },
+            .{ .hw = "slate", .kind = .primary },
+            .{ .hw = "apple", .kind = .primary },
+            .{ .hw = "Café", .kind = .primary },
+            .{ .hw = "Їжак", .kind = .primary },
+            .{ .hw = "їжк", .kind = .primary },
+            .{ .hw = "їжаак", .kind = .primary },
+            .{ .hw = "кі", .kind = .primary },
+            .{ .hw = "слово", .kind = .primary },
+            .{ .hw = "foo[1]bar", .kind = .primary },
+            .{ .hw = "foo2bar", .kind = .primary },
+        };
+        for (words) |item| {
+            const aid = try w.addArticle("<p>Definition</p>", item.hw);
+            try w.addHeadword(item.hw, aid, item.kind);
+        }
+        try w.finish("wild-dict", "Wild Dict", "Wild", "", "native");
+    }
+
+    var r = try Reader.open(gpa, tmp_path);
+    defer r.close();
+    try std.testing.expect(r.has_fts);
+
+    // Path A: leading literal prefix "foo*bar" (also tests ** collapsing via "foo**bar")
+    {
+        const hits = try r.searchWildcard("foo**bar", 10);
+        defer {
+            for (hits) |*h| @constCast(h).deinit(gpa);
+            gpa.free(hits);
+        }
+        try std.testing.expectEqual(@as(usize, 4), hits.len);
+        // Shorter first: foobar (6), foo2bar (7), foo[1]bar (9), fooxxxbar (9)
+        try std.testing.expectEqualStrings("foobar", hits[0].word);
+        try std.testing.expectEqualStrings("foo2bar", hits[1].word);
+        try std.testing.expectEqualStrings("foo[1]bar", hits[2].word);
+        try std.testing.expectEqualStrings("fooxxxbar", hits[3].word);
+        try std.testing.expectEqual(MatchTier.wildcard, hits[0].match_tier);
+    }
+
+    // Path B: leading wildcard with >=3-char segment "*tion" (FTS5 trigram pre-filter)
+    {
+        const hits = try r.searchWildcard("*tion", 10);
+        defer {
+            for (hits) |*h| @constCast(h).deinit(gpa);
+            gpa.free(hits);
+        }
+        try std.testing.expectEqual(@as(usize, 2), hits.len);
+        try std.testing.expectEqualStrings("action", hits[0].word);
+        try std.testing.expectEqualStrings("nation", hits[1].word);
+    }
+
+    // Path C: leading wildcard without 3-char segment "?at" (primary before alias, alphabetical)
+    {
+        const hits = try r.searchWildcard("?at", 10);
+        defer {
+            for (hits) |*h| @constCast(h).deinit(gpa);
+            gpa.free(hits);
+        }
+        try std.testing.expectEqual(@as(usize, 3), hits.len);
+        try std.testing.expectEqualStrings("bat", hits[0].word);
+        try std.testing.expectEqualStrings("cat", hits[1].word);
+        try std.testing.expectEqualStrings("hat", hits[2].word);
+    }
+
+    // Path C: Wordle-style "?????" (5 Unicode codepoints, includes Cyrillic "слово"!)
+    {
+        const hits = try r.searchWildcard("?????", 10);
+        defer {
+            for (hits) |*h| @constCast(h).deinit(gpa);
+            gpa.free(hits);
+        }
+        try std.testing.expectEqual(@as(usize, 5), hits.len);
+        try std.testing.expectEqualStrings("apple", hits[0].word);
+        try std.testing.expectEqualStrings("crane", hits[1].word);
+        try std.testing.expectEqualStrings("slate", hits[2].word);
+        try std.testing.expectEqualStrings("слово", hits[3].word);
+        try std.testing.expectEqualStrings("їжаак", hits[4].word);
+    }
+
+    // Multi-byte UTF-8 Cyrillic '?' matches exactly 1 codepoint (not 1 byte)
+    {
+        const hits = try r.searchWildcard("їж?к", 10);
+        defer {
+            for (hits) |*h| @constCast(h).deinit(gpa);
+            gpa.free(hits);
+        }
+        try std.testing.expectEqual(@as(usize, 1), hits.len);
+        try std.testing.expectEqualStrings("Їжак", hits[0].word);
+    }
+
+    // "????" matches 4-codepoint "Café" and "Їжак", NOT 2-codepoint 4-byte "кі"
+    {
+        const hits = try r.searchWildcard("????", 10);
+        defer {
+            for (hits) |*h| @constCast(h).deinit(gpa);
+            gpa.free(hits);
+        }
+        try std.testing.expectEqual(@as(usize, 2), hits.len);
+        try std.testing.expectEqualStrings("Café", hits[0].word);
+        try std.testing.expectEqualStrings("Їжак", hits[1].word);
+    }
+
+    // Literal '[' escaping in SQLite GLOB: "foo[1]*" matches only "foo[1]bar", NOT "foo1bar" or "foo2bar"
+    {
+        const hits = try r.searchWildcard("foo[1]*", 10);
+        defer {
+            for (hits) |*h| @constCast(h).deinit(gpa);
+            gpa.free(hits);
+        }
+        try std.testing.expectEqual(@as(usize, 1), hits.len);
+        try std.testing.expectEqualStrings("foo[1]bar", hits[0].word);
+    }
+
+    // Degenerate *-only pattern returns empty slice
+    {
+        const hits = try r.searchWildcard("***", 10);
+        defer gpa.free(hits);
+        try std.testing.expectEqual(@as(usize, 0), hits.len);
+    }
+
+    // Legacy fallback when has_fts == false still works via covering index
+    {
+        r.has_fts = false;
+        const hits = try r.searchWildcard("*tion", 10);
+        defer {
+            for (hits) |*h| @constCast(h).deinit(gpa);
+            gpa.free(hits);
+        }
+        try std.testing.expectEqual(@as(usize, 2), hits.len);
+        try std.testing.expectEqualStrings("action", hits[0].word);
+        try std.testing.expectEqualStrings("nation", hits[1].word);
+    }
 }

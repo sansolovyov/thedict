@@ -143,7 +143,7 @@ public struct DictionaryRootView: View {
                 .autocorrectionDisabled()
                 #endif
                 .onSubmit {
-                    Task { await store.openWord(store.query) }
+                    Task { await store.submitQuery() }
                 }
 
                 if !store.query.isEmpty {
@@ -331,44 +331,67 @@ public struct DictionaryRootView: View {
     }
 
     // Redict-style dense, scannable results list with 1-line definition preview
+    @ViewBuilder
     private var searchResultsList: some View {
-        List(store.searchHits) { hit in
-            Button {
-                searchFocused = false
-                Task { await store.openHit(hit) }
-            } label: {
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(hit.word)
-                            .font(.system(size: 17, weight: .semibold))
-                            .foregroundStyle(.primary)
-                        Spacer(minLength: 4)
-                        if store.selectedDictId == nil {
-                            Text(hit.dictTitle)
-                                .font(.system(size: 11, weight: .medium))
+        if store.searchHits.isEmpty {
+            VStack(spacing: 8) {
+                Text("No matches")
+                    .font(.headline)
+                    .foregroundStyle(.secondary)
+                Text("Tip: use * for any characters and ? for a single character (e.g. s*dipity, ??at).")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            List(store.searchHits) { hit in
+                Button {
+                    searchFocused = false
+                    Task { await store.openHit(hit) }
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text(hit.word)
+                                .font(.system(size: 17, weight: .semibold))
+                                .foregroundStyle(.primary)
+                            Spacer(minLength: 4)
+                            if store.selectedDictId == nil {
+                                Text(hit.dictTitle)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        if !hit.snippet.isEmpty {
+                            Text(hit.snippet)
+                                .font(.system(size: 14))
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .lineLimit(2)
                         }
                     }
-                    if !hit.snippet.isEmpty {
-                        Text(hit.snippet)
-                            .font(.system(size: 14))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                    }
+                    .padding(.vertical, 3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
-                .padding(.vertical, 3)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
             }
-            .buttonStyle(.plain)
+            .listStyle(.plain)
         }
-        .listStyle(.plain)
     }
 
+    @ViewBuilder
     private var recentHistoryList: some View {
-        List {
-            if !store.history.isEmpty {
+        if store.history.isEmpty {
+            VStack(spacing: 6) {
+                Text("Search any word, or use * and ? wildcards.")
+                    .font(.subheadline)
+                    .foregroundStyle(.tertiary)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            List {
                 Section {
                     ForEach(store.history) { item in
                         Button {
@@ -398,8 +421,8 @@ public struct DictionaryRootView: View {
                     }
                 }
             }
+            .listStyle(.plain)
         }
-        .listStyle(.plain)
     }
 
     private var emptyLibraryState: some View {

@@ -30,6 +30,14 @@ pub fn unixTimestamp() i64 {
     return c.time(null);
 }
 
+pub fn monotonicMillis() i64 {
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts) == 0) {
+        return @as(i64, @intCast(ts.sec)) * 1000 + @divTrunc(@as(i64, @intCast(ts.nsec)), 1_000_000);
+    }
+    return c.time(null) * 1000;
+}
+
 pub fn dupeZ(allocator: Allocator, s: []const u8) Allocator.Error![:0]u8 {
     const buf = try allocator.allocSentinel(u8, s.len, 0);
     @memcpy(buf[0..s.len], s);

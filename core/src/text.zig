@@ -83,6 +83,180 @@ fn foldCodepoint(cp: u21) u21 {
     };
 }
 
+/// Count UTF-8 codepoints in `s`.
+pub fn utf8CodepointCount(s: []const u8) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < s.len) {
+        const n = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
+        i += @min(n, s.len - i);
+        count += 1;
+    }
+    return count;
+}
+
+/// Return `true` if a normalized query contains wildcard metacharacters (`*` or `?`).
+pub fn isWildcardQuery(norm_query: []const u8) bool {
+    return std.mem.indexOfAny(u8, norm_query, "*?") != null;
+}
+
+pub const WildcardPattern = struct {
+    /// Normalized pattern with consecutive `*` collapsed (UTF-8).
+    normalized: []u8,
+    /// SQLite `GLOB`-ready pattern (`[` escaped as `[[]`).
+    glob_pattern: []u8,
+    /// Longest literal prefix before the first `*` or `?` (slice into `normalized`).
+    leading_literal: []const u8,
+    /// Contiguous literal segments with >= 3 UTF-8 codepoints (slices into `normalized`),
+    /// sorted longest-first and capped at 4 distinct segments for FTS5 trigram pre-filtering.
+    best_segments: [][]const u8,
+    /// Whether the pattern contains at least one `*`.
+    has_star: bool,
+    /// Minimum UTF-8 codepoint length (count of non-`*` codepoints: literals + `?`).
+    /// When `!has_star`, this is the exact required codepoint length.
+    min_cp_len: usize,
+
+    pub fn deinit(self: *WildcardPattern, allocator: Allocator) void {
+        allocator.free(self.normalized);
+        allocator.free(self.glob_pattern);
+        allocator.free(self.best_segments);
+        self.* = undefined;
+    }
+};
+
+/// Parse a normalized wildcard query into metadata and a SQLite `GLOB` pattern.
+/// - Collapses consecutive `*` (`**` -> `*`).
+/// - Returns `null` for degenerate patterns containing only `*` and spaces (e.g. `*`, `***`).
+/// - Escapes literal `[` as `[[]` so SQLite `GLOB` never interprets character classes.
+pub fn parseWildcardPattern(allocator: Allocator, norm_query: []const u8) !?WildcardPattern {
+    if (norm_query.len == 0) return null;
+
+    var normalized_list: std.ArrayList(u8) = .empty;
+    errdefer normalized_list.deinit(allocator);
+    try normalized_list.ensureTotalCapacity(allocator, norm_query.len);
+
+    var prev_star = false;
+    var has_meaningful = false;
+    for (norm_query) |c| {
+        if (c == '*') {
+            if (!prev_star) {
+                try normalized_list.append(allocator, '*');
+                prev_star = true;
+            }
+        } else {
+            prev_star = false;
+            if (c != ' ') has_meaningful = true;
+            try normalized_list.append(allocator, c);
+        }
+    }
+
+    if (!has_meaningful) {
+        normalized_list.deinit(allocator);
+        return null;
+    }
+
+    const normalized = try normalized_list.toOwnedSlice(allocator);
+    errdefer allocator.free(normalized);
+
+    var glob_list: std.ArrayList(u8) = .empty;
+    errdefer glob_list.deinit(allocator);
+    try glob_list.ensureTotalCapacity(allocator, normalized.len);
+    for (normalized) |c| {
+        if (c == '[') {
+            try glob_list.appendSlice(allocator, "[[]");
+        } else {
+            try glob_list.append(allocator, c);
+        }
+    }
+    const glob_pattern = try glob_list.toOwnedSlice(allocator);
+    errdefer allocator.free(glob_pattern);
+
+    const first_wild = std.mem.indexOfAny(u8, normalized, "*?") orelse normalized.len;
+    const leading_literal = normalized[0..first_wild];
+
+    var has_star = false;
+    var min_cp_len: usize = 0;
+
+    const SegInfo = struct {
+        slice: []const u8,
+        cp_len: usize,
+    };
+    var segs: std.ArrayList(SegInfo) = .empty;
+    defer segs.deinit(allocator);
+
+    var seg_start: usize = 0;
+    var seg_cp: usize = 0;
+    var i: usize = 0;
+    while (i < normalized.len) {
+        const b = normalized[i];
+        if (b == '*' or b == '?') {
+            if (seg_cp >= 3) {
+                const seg_slice = normalized[seg_start..i];
+                var dup = false;
+                for (segs.items) |existing| {
+                    if (std.mem.eql(u8, existing.slice, seg_slice)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    try segs.append(allocator, .{ .slice = seg_slice, .cp_len = seg_cp });
+                }
+            }
+            if (b == '*') {
+                has_star = true;
+            } else {
+                min_cp_len += 1;
+            }
+            i += 1;
+            seg_start = i;
+            seg_cp = 0;
+            continue;
+        }
+        const n = std.unicode.utf8ByteSequenceLength(b) catch 1;
+        const step = @min(n, normalized.len - i);
+        i += step;
+        min_cp_len += 1;
+        seg_cp += 1;
+    }
+    if (seg_cp >= 3) {
+        const seg_slice = normalized[seg_start..normalized.len];
+        var dup = false;
+        for (segs.items) |existing| {
+            if (std.mem.eql(u8, existing.slice, seg_slice)) {
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) {
+            try segs.append(allocator, .{ .slice = seg_slice, .cp_len = seg_cp });
+        }
+    }
+
+    // Sort longest segments first so FTS5 intersects the most selective trigrams first
+    std.mem.sort(SegInfo, segs.items, {}, struct {
+        fn lessThan(_: void, a: SegInfo, b: SegInfo) bool {
+            if (a.cp_len != b.cp_len) return a.cp_len > b.cp_len;
+            return std.mem.order(u8, a.slice, b.slice) == .lt;
+        }
+    }.lessThan);
+
+    const seg_count = @min(segs.items.len, 4);
+    const best_segments = try allocator.alloc([]const u8, seg_count);
+    for (0..seg_count) |idx| {
+        best_segments[idx] = segs.items[idx].slice;
+    }
+
+    return .{
+        .normalized = normalized,
+        .glob_pattern = glob_pattern,
+        .leading_literal = leading_literal,
+        .best_segments = best_segments,
+        .has_star = has_star,
+        .min_cp_len = min_cp_len,
+    };
+}
+
 /// Compute the exclusive upper bound for a SQLite `norm_key >= prefix AND norm_key < upper` range scan.
 /// Returns `null` if no upper bound exists (empty prefix or all 0xFF bytes).
 pub fn prefixUpperBound(allocator: Allocator, prefix: []const u8) !?[]u8 {
@@ -454,4 +628,50 @@ test "extractSnippet prefers .def and strips tags" {
     defer gpa.free(snip);
     try std.testing.expectEqualStrings("Toward the stern; & aft.", snip);
     try std.testing.expectEqualStrings("Webster's 1913", makeShortTitle("Webster's 1913 Unabridged Dictionary", 24));
+}
+
+test "wildcard detection and pattern parsing" {
+    const gpa = std.testing.allocator;
+
+    try std.testing.expect(!isWildcardQuery("serendipity"));
+    try std.testing.expect(isWildcardQuery("s*dipity"));
+    try std.testing.expect(isWildcardQuery("?at"));
+
+    // normalizeKey preserves * and ? while folding accents and Cyrillic
+    const k1 = try normalizeKey(gpa, "S*DÍP?TY");
+    defer gpa.free(k1);
+    try std.testing.expectEqualStrings("s*dip?ty", k1);
+
+    const k2 = try normalizeKey(gpa, "ЇЖ?К*");
+    defer gpa.free(k2);
+    try std.testing.expectEqualStrings("їж?к*", k2);
+
+    // Degenerate *-only patterns return null
+    try std.testing.expect((try parseWildcardPattern(gpa, "*")) == null);
+    try std.testing.expect((try parseWildcardPattern(gpa, "***")) == null);
+    try std.testing.expect((try parseWildcardPattern(gpa, "* *")) == null);
+
+    // Collapsing ** -> *, extracting leading literal and FTS segments
+    var p1 = (try parseWildcardPattern(gpa, "foo***bar*baz")).?;
+    defer p1.deinit(gpa);
+    try std.testing.expectEqualStrings("foo*bar*baz", p1.normalized);
+    try std.testing.expectEqualStrings("foo*bar*baz", p1.glob_pattern);
+    try std.testing.expectEqualStrings("foo", p1.leading_literal);
+    try std.testing.expect(p1.has_star);
+    try std.testing.expectEqual(@as(usize, 9), p1.min_cp_len);
+    try std.testing.expectEqual(@as(usize, 3), p1.best_segments.len);
+
+    // Escaping literal '[' for SQLite GLOB
+    var p2 = (try parseWildcardPattern(gpa, "foo[1]*")).?;
+    defer p2.deinit(gpa);
+    try std.testing.expectEqualStrings("foo[[]1]*", p2.glob_pattern);
+    try std.testing.expectEqualStrings("foo[1]", p2.leading_literal);
+
+    // Fixed-length Wordle pattern with Cyrillic UTF-8
+    var p3 = (try parseWildcardPattern(gpa, "їж?к")).?;
+    defer p3.deinit(gpa);
+    try std.testing.expect(!p3.has_star);
+    try std.testing.expectEqual(@as(usize, 4), p3.min_cp_len);
+    try std.testing.expectEqualStrings("їж", p3.leading_literal);
+    try std.testing.expectEqual(@as(usize, 0), p3.best_segments.len);
 }

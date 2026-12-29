@@ -419,6 +419,7 @@ pub const Library = struct {
     const MergedHit = struct {
         word: []u8,
         norm_key: []u8,
+        cp_len: usize = 0,
         dict_id: []const u8,
         dict_title: []const u8,
         dict_order: i32,
@@ -437,7 +438,8 @@ pub const Library = struct {
     };
 
     /// Search across all enabled dictionaries (or a single dictionary) and return ranked JSON hits.
-    /// Falls back to FTS5 substring/fuzzy search when prefix search yields fewer than `limit` hits.
+    /// Automatically dispatches to wildcard mode when the query contains `*` or `?`.
+    /// Otherwise runs fast prefix search and falls back to FTS5 substring/fuzzy search.
     pub fn searchJson(
         self: *Library,
         query: []const u8,
@@ -449,6 +451,10 @@ pub const Library = struct {
         defer self.allocator.free(norm_q);
 
         if (norm_q.len == 0) return try self.allocator.dupe(u8, "[]");
+
+        if (text.isWildcardQuery(norm_q)) {
+            return try self.searchWildcardJson(norm_q, dict_id_filter, eff_limit);
+        }
 
         var merged: std.ArrayList(MergedHit) = .empty;
         defer {
@@ -573,6 +579,112 @@ pub const Library = struct {
             try w.print(",\"article_id\":{d},\"snippet\":", .{m.article_id});
             try text.writeJsonString(w, m.snippet);
             try w.print(",\"exact\":{s}}}", .{if (m.exact) "true" else "false"});
+        }
+        try w.writeByte(']');
+        return try out.toOwnedSlice();
+    }
+
+    fn searchWildcardJson(
+        self: *Library,
+        norm_q: []const u8,
+        dict_id_filter: ?[]const u8,
+        eff_limit: u32,
+    ) ![]u8 {
+        var merged: std.ArrayList(MergedHit) = .empty;
+        defer {
+            for (merged.items) |*m| m.deinit(self.allocator);
+            merged.deinit(self.allocator);
+        }
+
+        for (self.dicts.items) |*d| {
+            if (!matchesFilter(d, dict_id_filter)) continue;
+            const reader = &(d.reader orelse continue);
+
+            const hits = try reader.searchWildcard(norm_q, eff_limit);
+            var transferred = false;
+            defer {
+                if (!transferred) {
+                    for (hits) |*h| @constCast(h).deinit(self.allocator);
+                }
+                self.allocator.free(hits);
+            }
+
+            try merged.ensureUnusedCapacity(self.allocator, hits.len);
+            transferred = true;
+
+            for (hits) |h| {
+                merged.appendAssumeCapacity(.{
+                    .word = h.word,
+                    .norm_key = h.norm_key,
+                    .cp_len = text.utf8CodepointCount(h.norm_key),
+                    .dict_id = d.record.id,
+                    .dict_title = d.record.short_title,
+                    .dict_order = d.record.sort_order,
+                    .article_id = h.article_id,
+                    .snippet = h.snippet,
+                    .exact = h.exact,
+                    .kind = h.kind,
+                    .match_tier = h.match_tier,
+                    .fuzzy_dist = h.fuzzy_dist,
+                });
+            }
+        }
+
+        std.mem.sort(MergedHit, merged.items, {}, struct {
+            fn lessThan(_: void, a: MergedHit, b: MergedHit) bool {
+                if (a.kind != b.kind) return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+                if (a.cp_len != b.cp_len) return a.cp_len < b.cp_len;
+                const cmp = std.mem.order(u8, a.norm_key, b.norm_key);
+                if (cmp != .eq) return cmp == .lt;
+                return a.dict_order < b.dict_order;
+            }
+        }.lessThan);
+
+        var out: std.Io.Writer.Allocating = .init(self.allocator);
+        errdefer out.deinit();
+        const w = &out.writer;
+
+        // Deduplicate: by norm_key in All mode, by (article_id, norm_key) in single-dict mode
+        var seen_norm = std.StringHashMap(void).init(self.allocator);
+        defer seen_norm.deinit();
+
+        var selected_indices: std.ArrayList(usize) = .empty;
+        defer selected_indices.deinit(self.allocator);
+
+        try w.writeByte('[');
+        var emitted: usize = 0;
+        for (merged.items, 0..) |m, idx| {
+            if (emitted >= eff_limit) break;
+
+            if (dict_id_filter == null) {
+                const gop = try seen_norm.getOrPut(m.norm_key);
+                if (gop.found_existing) continue;
+            } else {
+                var dup = false;
+                for (selected_indices.items) |prev_idx| {
+                    const prev = merged.items[prev_idx];
+                    if (prev.article_id == m.article_id and std.mem.eql(u8, prev.norm_key, m.norm_key)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                try selected_indices.append(self.allocator, idx);
+            }
+
+            if (emitted > 0) try w.writeByte(',');
+            try w.writeAll("{\"word\":");
+            try text.writeJsonString(w, m.word);
+            try w.writeAll(",\"norm_key\":");
+            try text.writeJsonString(w, m.norm_key);
+            try w.writeAll(",\"dict_id\":");
+            try text.writeJsonString(w, m.dict_id);
+            try w.writeAll(",\"dict_title\":");
+            try text.writeJsonString(w, m.dict_title);
+            try w.print(",\"article_id\":{d},\"snippet\":", .{m.article_id});
+            try text.writeJsonString(w, m.snippet);
+            try w.print(",\"exact\":{s}}}", .{if (m.exact) "true" else "false"});
+            emitted += 1;
         }
         try w.writeByte(']');
         return try out.toOwnedSlice();
@@ -1007,4 +1119,86 @@ test "Library multi-dictionary search ranks exact > prefix > substring > fuzzy" 
     try std.testing.expectEqual(@as(usize, 1), fuzzy_parsed.value.len);
     try std.testing.expectEqualStrings("serendipity", fuzzy_parsed.value[0].word);
     try std.testing.expect(!fuzzy_parsed.value[0].exact);
+}
+
+test "Library wildcard search ranks primary > alias, shorter first, and deduplicates across dicts" {
+    const gpa = std.testing.allocator;
+    const base_dir = "/tmp/thedict_lib_wildcard_test";
+    const d1_path = base_dir ++ "/dict1.thedict";
+    const d2_path = base_dir ++ "/dict2.thedict";
+    defer {
+        fs_util.removeFile(gpa, d1_path);
+        fs_util.removeFile(gpa, d2_path);
+        fs_util.removeFile(gpa, base_dir ++ "/library.db");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-wal");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-shm");
+    }
+
+    try fs_util.mkdirAll(gpa, base_dir);
+
+    // Dict 1 (sort_order = 0)
+    {
+        var w = try dict_db.Writer.create(gpa, d1_path);
+        defer w.deinit();
+        const a1 = try w.addArticle("<p>Feline (dict1)</p>", "cat");
+        try w.addHeadword("cat", a1, .primary);
+        const a2 = try w.addArticle("<p>Longer word</p>", "combat");
+        try w.addHeadword("combat", a2, .primary);
+        const a3 = try w.addArticle("<p>Headwear alias</p>", "hat");
+        try w.addHeadword("hat", a3, .alias);
+        try w.finish("wdict-one", "Wild Dict One", "WD1", "", "native");
+    }
+
+    // Dict 2 (sort_order = 1): duplicates "cat", adds "at" and "bat"
+    {
+        var w = try dict_db.Writer.create(gpa, d2_path);
+        defer w.deinit();
+        const a1 = try w.addArticle("<p>Feline (dict2)</p>", "cat");
+        try w.addHeadword("cat", a1, .primary);
+        const a2 = try w.addArticle("<p>Preposition</p>", "at");
+        try w.addHeadword("at", a2, .primary);
+        const a3 = try w.addArticle("<p>Flying mammal</p>", "bat");
+        try w.addHeadword("bat", a3, .primary);
+        try w.finish("wdict-two", "Wild Dict Two", "WD2", "", "native");
+    }
+
+    const lib = try Library.open(gpa, base_dir);
+    defer lib.close();
+
+    const j1 = try lib.attachDictJson(d1_path);
+    gpa.free(j1);
+    const j2 = try lib.attachDictJson(d2_path);
+    gpa.free(j2);
+
+    const Hit = struct {
+        word: []const u8,
+        dict_id: []const u8,
+    };
+
+    // All-dicts mode: "*at" -> primary shorter first ("at", "bat", "cat" from wdict-one, "combat"), then alias ("hat")
+    // "cat" is deduplicated across dicts, keeping wdict-one (lower sort_order)
+    const all_json = try lib.searchJson("*at", null, 10);
+    defer gpa.free(all_json);
+    const parsed = try std.json.parseFromSlice([]Hit, gpa, all_json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+
+    try std.testing.expectEqual(@as(usize, 5), parsed.value.len);
+    try std.testing.expectEqualStrings("at", parsed.value[0].word);
+    try std.testing.expectEqualStrings("bat", parsed.value[1].word);
+    try std.testing.expectEqualStrings("cat", parsed.value[2].word);
+    try std.testing.expectEqualStrings("wdict-one", parsed.value[2].dict_id);
+    try std.testing.expectEqualStrings("combat", parsed.value[3].word);
+    try std.testing.expectEqualStrings("hat", parsed.value[4].word);
+
+    // Single-dict mode: only hits from wdict-two ("at", "bat", "cat")
+    const d2_json = try lib.searchJson("*at", "wdict-two", 10);
+    defer gpa.free(d2_json);
+    const parsed_d2 = try std.json.parseFromSlice([]Hit, gpa, d2_json, .{ .ignore_unknown_fields = true });
+    defer parsed_d2.deinit();
+
+    try std.testing.expectEqual(@as(usize, 3), parsed_d2.value.len);
+    try std.testing.expectEqualStrings("at", parsed_d2.value[0].word);
+    try std.testing.expectEqualStrings("bat", parsed_d2.value[1].word);
+    try std.testing.expectEqualStrings("cat", parsed_d2.value[2].word);
+    try std.testing.expectEqualStrings("wdict-two", parsed_d2.value[2].dict_id);
 }

@@ -545,6 +545,17 @@ test "C ABI thedict_import_stardict" {
     try std.testing.expect(err == null and imp != null);
     defer thedict_free_string(imp);
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(imp.?), "C ABI StarDict") != null);
+
+    // Wildcard search via C ABI
+    const wild = thedict_search(lib, "ab?ft", null, 10, &err);
+    try std.testing.expect(err == null and wild != null);
+    defer thedict_free_string(wild);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(wild.?), "Abaft") != null);
+
+    const empty_wild = thedict_search(lib, "***", null, 10, &err);
+    try std.testing.expect(err == null and empty_wild != null);
+    defer thedict_free_string(empty_wild);
+    try std.testing.expectEqualStrings("[]", std.mem.span(empty_wild.?));
 }
 
 test "C ABI thedict_import_dsl" {

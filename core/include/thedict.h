@@ -120,7 +120,9 @@ int32_t thedict_remove_dictionary(
 
 // --- Search & Lookup ---
 
-/// Prefix/exact search across enabled dictionaries (or a single dictionary if `dict_id_filter` is non-NULL/non-empty).
+/// Prefix/exact, fallback, or wildcard search across enabled dictionaries
+/// (or a single dictionary if `dict_id_filter` is non-NULL/non-empty).
+/// Queries containing `*` (0+ characters) or `?` (1 Unicode codepoint) automatically use wildcard mode.
 /// Returns JSON array:
 /// `[{"word":"...","norm_key":"...","dict_id":"...","dict_title":"...","article_id":123,"snippet":"...","exact":true}]`
 char* thedict_search(

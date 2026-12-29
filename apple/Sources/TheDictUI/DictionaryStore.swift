@@ -84,6 +84,10 @@ public final class DictionaryStore {
         }
     }
 
+    public static func isWildcardQuery(_ text: String) -> Bool {
+        text.contains("*") || text.contains("?")
+    }
+
     public func updateQuery(_ newQuery: String) {
         query = newQuery
         searchTask?.cancel()
@@ -95,8 +99,9 @@ public final class DictionaryStore {
         }
 
         let dictFilter = selectedDictId
+        let delayMs = Self.isWildcardQuery(trimmed) ? 90 : 35
         searchTask = Task {
-            try? await Task.sleep(for: .milliseconds(35))
+            try? await Task.sleep(for: .milliseconds(delayMs))
             guard !Task.isCancelled else { return }
             do {
                 let hits = try await library.search(query: trimmed, dictId: dictFilter, limit: 40)
@@ -106,6 +111,18 @@ public final class DictionaryStore {
                 self.errorMessage = error.localizedDescription
             }
         }
+    }
+
+    public func submitQuery() async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if Self.isWildcardQuery(trimmed) {
+            if let first = searchHits.first {
+                await openHit(first)
+            }
+            return
+        }
+        await openWord(trimmed)
     }
 
     public func selectDictionaryFilter(_ dictId: String?) async {
