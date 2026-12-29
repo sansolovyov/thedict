@@ -80,11 +80,16 @@ pub fn renderDocument(
         \\  --td-bg: {s};
         \\  --td-surface: {s};
         \\  --td-fg: {s};
+        \\  --td-fg-secondary: {s};
         \\  --td-fg-muted: {s};
         \\  --td-accent: {s};
+        \\  --td-accent-soft: {s};
+        \\  --td-accent-underline: {s};
         \\  --td-border: {s};
-        \\  --td-serif: 'Iowan Old Style', 'Source Serif 4', Charter, Georgia, 'Times New Roman', serif;
+        \\  --td-quote-border: {s};
+        \\  --td-serif: 'Iowan Old Style', 'New York', 'Source Serif 4', Charter, Georgia, 'Times New Roman', serif;
         \\  --td-sans: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, sans-serif;
+        \\  --td-mono: ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
         \\}}
         \\* {{ box-sizing: border-box; }}
         \\html, body {{
@@ -93,16 +98,26 @@ pub fn renderDocument(
         \\  background: var(--td-bg);
         \\  color: var(--td-fg);
         \\  font-family: var(--td-serif);
-        \\  font-size: calc(16px * var(--td-scale));
-        \\  line-height: 1.58;
+        \\  font-size: calc(16.5px * var(--td-scale));
+        \\  line-height: 1.62;
         \\  -webkit-text-size-adjust: 100%;
         \\  word-wrap: break-word;
         \\  overflow-wrap: break-word;
+        \\  font-kerning: normal;
+        \\  font-variant-ligatures: common-ligatures;
+        \\  hanging-punctuation: first;
+        \\  text-rendering: optimizeLegibility;
+        \\}}
+        \\html[data-theme="dark"] body {{
+        \\  -webkit-font-smoothing: antialiased;
+        \\}}
+        \\::selection {{
+        \\  background: var(--td-accent-soft);
         \\}}
         \\.td-root {{
-        \\  max-width: 760px;
+        \\  max-width: 700px;
         \\  margin: 0 auto;
-        \\  padding: 12px 16px 40px;
+        \\  padding: 14px 18px 44px;
         \\}}
         \\.td-dict-section {{
         \\  margin-bottom: 24px;
@@ -130,57 +145,214 @@ pub fn renderDocument(
         \\  background: var(--td-surface);
         \\  border: 1px solid var(--td-border);
         \\}}
-        \\/* Clean defaults for unstyled / unified dictionaries */
-        \\.td-body a {{ color: var(--td-accent); text-decoration: none; }}
-        \\.td-body a:hover {{ text-decoration: underline; }}
-        \\.td-body h1, .td-body h2, .td-body h3 {{ color: var(--td-fg); margin: 0.4em 0; }}
-        \\.td-body p {{ margin: 0.45em 0; }}
-        \\.td-body ul, .td-body ol {{ padding-left: 1.4em; margin: 0.5em 0; }}
-        \\.td-body table {{ border-collapse: collapse; max-width: 100%; }}
-        \\.td-body td, .td-body th {{ border: 1px solid var(--td-border); padding: 4px 8px; }}
+        \\/* Minimal universal media safety (applies in all modes including dict_raw) */
         \\.td-body img {{ max-width: 100%; height: auto; }}
-        \\.td-unified {{
-        \\  font-family: var(--td-serif) !important;
-        \\  color: var(--td-fg) !important;
-        \\}}
-        \\.td-unified * {{
-        \\  background-color: transparent !important;
-        \\  color: inherit !important;
-        \\}}
-        \\.td-unified a {{ color: var(--td-accent) !important; }}
-        \\/* Let dictionary containers sit flush inside app shell */
-        \\.td-body .w1913 {{
+        \\/* Non-raw themed defaults for dictionaries with custom CSS */
+        \\.td-body:not(.td-raw) a {{ color: var(--td-accent); text-decoration: none; }}
+        \\.td-body:not(.td-raw) a:hover {{ text-decoration: underline; }}
+        \\.td-body:not(.td-raw) .w1913 {{
         \\  padding: 0 !important;
         \\  border-radius: 0 !important;
         \\  background-color: transparent !important;
-        \\  font-size: calc(16px * var(--td-scale)) !important;
+        \\  font-size: calc(16.5px * var(--td-scale)) !important;
         \\}}
-        \\/* Clean defaults for StarDict plain/XDXF/Pango entries */
-        \\.td-body .sd-hw {{ font-size: 1.25em; font-weight: 700; margin-bottom: 0.25em; }}
-        \\.td-body .sd-phonetic {{ color: var(--td-fg-muted); font-family: var(--td-sans); margin-bottom: 0.35em; }}
-        \\.td-body .sd-ex {{ color: var(--td-fg-muted); font-style: italic; margin: 0.25em 0 0.25em 1em; }}
-        \\.td-body .sd-co {{ color: var(--td-fg-muted); font-size: 0.92em; }}
-        \\.td-body .sd-abr {{ color: var(--td-fg-muted); font-style: italic; }}
-        \\/* Clean defaults for ABBYY Lingvo DSL entries */
-        \\.td-body .dsl-m {{ margin: 0.15em 0; }}
-        \\.td-body .dsl-m0 {{ margin-left: 0; }}
-        \\.td-body .dsl-m1 {{ margin-left: 0; }}
-        \\.td-body .dsl-m2 {{ margin-left: 1.1em; }}
-        \\.td-body .dsl-m3 {{ margin-left: 2.2em; }}
-        \\.td-body .dsl-m4 {{ margin-left: 3.3em; }}
-        \\.td-body .dsl-m5 {{ margin-left: 4.4em; }}
-        \\.td-body .dsl-m6 {{ margin-left: 5.5em; }}
-        \\.td-body .dsl-m7 {{ margin-left: 6.6em; }}
-        \\.td-body .dsl-m8 {{ margin-left: 7.7em; }}
-        \\.td-body .dsl-m9 {{ margin-left: 8.8em; }}
-        \\.td-body .dsl-t {{ color: var(--td-fg-muted); font-family: var(--td-sans); }}
-        \\.td-body .dsl-p {{ color: var(--td-fg-muted); font-style: italic; font-size: 0.92em; text-decoration: none; }}
-        \\.td-body .dsl-ex {{ color: var(--td-fg-muted); font-style: italic; }}
-        \\.td-body .dsl-com {{ color: var(--td-fg-muted); font-size: 0.94em; }}
-        \\.td-body .dsl-c {{ color: var(--td-accent); }}
-        \\.td-body .dsl-stress {{ text-decoration: underline dotted; }}
-        \\.td-body .dsl-subentry {{ font-weight: 700; margin-top: 0.6em; }}
-        \\.td-body .dsl-sound {{ text-decoration: none; margin: 0 0.2em; }}
+        \\/* Editorial typography for unstyled dictionaries (has_css == false) and Unified mode */
+        \\.td-editorial {{
+        \\  font-family: var(--td-serif);
+        \\  color: var(--td-fg);
+        \\}}
+        \\.td-editorial .td-hw,
+        \\.td-editorial .sd-hw,
+        \\.td-editorial .hw,
+        \\.td-editorial .headword,
+        \\.td-editorial h1 {{
+        \\  font-family: var(--td-serif);
+        \\  font-size: 1.65em;
+        \\  font-weight: 700;
+        \\  line-height: 1.2;
+        \\  letter-spacing: -0.015em;
+        \\  color: var(--td-fg);
+        \\  margin: 0 0 0.25em;
+        \\}}
+        \\.td-editorial h2 {{
+        \\  font-size: 1.22em;
+        \\  font-weight: 600;
+        \\  line-height: 1.3;
+        \\  color: var(--td-fg);
+        \\  margin: 0.9em 0 0.35em;
+        \\}}
+        \\.td-editorial h3, .td-editorial h4 {{
+        \\  font-size: 1.05em;
+        \\  font-weight: 600;
+        \\  line-height: 1.35;
+        \\  color: var(--td-fg);
+        \\  margin: 0.75em 0 0.3em;
+        \\}}
+        \\.td-editorial p {{ margin: 0.45em 0; }}
+        \\.td-editorial a {{
+        \\  color: var(--td-accent);
+        \\  text-decoration: none;
+        \\}}
+        \\.td-editorial a[href^="entry://"] {{
+        \\  text-decoration: underline;
+        \\  text-decoration-color: var(--td-accent-underline);
+        \\  text-underline-offset: 2px;
+        \\  text-decoration-thickness: 1px;
+        \\}}
+        \\.td-editorial a:hover {{
+        \\  text-decoration: underline;
+        \\  text-decoration-color: var(--td-accent);
+        \\}}
+        \\/* Pronunciation / IPA */
+        \\.td-editorial .sd-phonetic,
+        \\.td-editorial .dsl-t,
+        \\.td-editorial .pron,
+        \\.td-editorial .ipa,
+        \\.td-editorial .phonetic,
+        \\.td-editorial .tr {{
+        \\  font-family: var(--td-sans);
+        \\  font-size: 0.9em;
+        \\  color: var(--td-fg-muted);
+        \\  letter-spacing: 0.01em;
+        \\}}
+        \\.td-editorial div.sd-phonetic {{ margin-bottom: 0.45em; }}
+        \\/* Part-of-speech badges */
+        \\.td-editorial .pos,
+        \\.td-editorial .sd-pos,
+        \\.td-editorial .part-of-speech,
+        \\.td-editorial .gram {{
+        \\  display: inline-block;
+        \\  font-family: var(--td-sans);
+        \\  font-size: 0.72em;
+        \\  font-weight: 600;
+        \\  font-style: normal;
+        \\  letter-spacing: 0.06em;
+        \\  text-transform: uppercase;
+        \\  padding: 0.12em 0.5em;
+        \\  border-radius: 4px;
+        \\  background: var(--td-accent-soft);
+        \\  color: var(--td-accent);
+        \\  vertical-align: 0.08em;
+        \\  margin-right: 0.35em;
+        \\}}
+        \\/* Abbreviations and domain labels */
+        \\.td-editorial .sd-abr,
+        \\.td-editorial .dsl-p,
+        \\.td-editorial abbr {{
+        \\  color: var(--td-fg-muted);
+        \\  font-style: italic;
+        \\  font-size: 0.92em;
+        \\  text-decoration: none;
+        \\}}
+        \\/* Numbered sense lists */
+        \\.td-editorial ul, .td-editorial ol {{
+        \\  padding-left: 1.45em;
+        \\  margin: 0.5em 0;
+        \\}}
+        \\.td-editorial li + li {{ margin-top: 0.45em; }}
+        \\.td-editorial ol > li::marker {{
+        \\  color: var(--td-accent);
+        \\  font-family: var(--td-sans);
+        \\  font-weight: 600;
+        \\  font-size: 0.88em;
+        \\  font-variant-numeric: tabular-nums;
+        \\}}
+        \\/* Examples and quotations */
+        \\.td-editorial blockquote,
+        \\.td-editorial .sd-ex,
+        \\.td-editorial div.ex,
+        \\.td-editorial .example,
+        \\.td-editorial .quote,
+        \\.td-editorial .cit {{
+        \\  color: var(--td-fg-muted);
+        \\  font-style: italic;
+        \\  border-left: 2px solid var(--td-quote-border);
+        \\  padding-left: 0.85em;
+        \\  margin: 0.4em 0 0.55em 0.1em;
+        \\  line-height: 1.52;
+        \\}}
+        \\.td-editorial span.ex,
+        \\.td-editorial .dsl-ex {{
+        \\  color: var(--td-fg-muted);
+        \\  font-style: italic;
+        \\}}
+        \\/* Etymology and usage notes */
+        \\.td-editorial .etym,
+        \\.td-editorial .etymology,
+        \\.td-editorial .note,
+        \\.td-editorial .usage,
+        \\.td-editorial aside {{
+        \\  background: var(--td-surface);
+        \\  border-radius: 6px;
+        \\  padding: 0.55em 0.85em;
+        \\  margin: 0.65em 0;
+        \\  font-size: 0.92em;
+        \\  color: var(--td-fg-secondary);
+        \\  line-height: 1.54;
+        \\}}
+        \\.td-editorial .sd-co,
+        \\.td-editorial .dsl-com {{
+        \\  color: var(--td-fg-muted);
+        \\  font-size: 0.92em;
+        \\}}
+        \\/* Editorial tables */
+        \\.td-editorial table {{
+        \\  display: block;
+        \\  overflow-x: auto;
+        \\  border-collapse: collapse;
+        \\  max-width: 100%;
+        \\  margin: 0.7em 0;
+        \\  font-family: var(--td-sans);
+        \\  font-size: 0.88em;
+        \\  font-variant-numeric: tabular-nums;
+        \\}}
+        \\.td-editorial th, .td-editorial td {{
+        \\  border: none;
+        \\  border-bottom: 1px solid var(--td-border);
+        \\  padding: 0.4em 0.65em;
+        \\  text-align: left;
+        \\}}
+        \\.td-editorial th {{
+        \\  background: var(--td-surface);
+        \\  font-weight: 600;
+        \\  color: var(--td-fg);
+        \\}}
+        \\/* Definition lists, dividers, inline code */
+        \\.td-editorial dl {{ margin: 0.5em 0; }}
+        \\.td-editorial dt {{ font-weight: 600; color: var(--td-fg); margin-top: 0.55em; }}
+        \\.td-editorial dd {{ margin: 0.2em 0 0.4em 1.2em; color: var(--td-fg-secondary); }}
+        \\.td-editorial hr {{ border: none; border-top: 1px solid var(--td-border); margin: 0.9em 0; }}
+        \\.td-editorial code, .td-editorial kbd {{
+        \\  font-family: var(--td-mono);
+        \\  font-size: 0.88em;
+        \\  background: var(--td-surface);
+        \\  padding: 0.1em 0.35em;
+        \\  border-radius: 4px;
+        \\}}
+        \\/* StarDict and ABBYY Lingvo DSL harmonization */
+        \\.td-editorial .sd-plain,
+        \\.td-editorial .sd-pango,
+        \\.td-editorial .sd-xdxf {{ margin: 0.25em 0; }}
+        \\.td-editorial .dsl-m {{ margin: 0.2em 0; }}
+        \\.td-editorial .dsl-m0 {{ margin-left: 0; }}
+        \\.td-editorial .dsl-m1 {{ margin-left: 0; }}
+        \\.td-editorial .dsl-m2 {{ margin-left: 1.1em; }}
+        \\.td-editorial .dsl-m3 {{ margin-left: 2.2em; }}
+        \\.td-editorial .dsl-m4 {{ margin-left: 3.3em; }}
+        \\.td-editorial .dsl-m5 {{ margin-left: 4.4em; }}
+        \\.td-editorial .dsl-m6 {{ margin-left: 5.5em; }}
+        \\.td-editorial .dsl-m7 {{ margin-left: 6.6em; }}
+        \\.td-editorial .dsl-m8 {{ margin-left: 7.7em; }}
+        \\.td-editorial .dsl-m9 {{ margin-left: 8.8em; }}
+        \\.td-editorial .dsl-c {{ color: var(--td-accent); }}
+        \\.td-editorial .dsl-stress {{ text-decoration: underline dotted; }}
+        \\.td-editorial .dsl-subentry {{ font-weight: 700; color: var(--td-fg); margin: 0.75em 0 0.2em; }}
+        \\.td-editorial .dsl-sound {{ text-decoration: none; margin: 0 0.2em; }}
+        \\/* Unified mode preserves .td-editorial hierarchy without !important color flattening */
+        \\.td-unified {{
+        \\  font-family: var(--td-serif);
+        \\  color: var(--td-fg);
+        \\}}
         \\</style>
         \\
     , .{
@@ -203,6 +375,11 @@ pub fn renderDocument(
             .sepia => "#201D18",
         },
         switch (theme) {
+            .light => "#3A3832",
+            .dark => "#C8C1B4",
+            .sepia => "#3D382F",
+        },
+        switch (theme) {
             .light => "#6E6A61",
             .dark => "#9B9589",
             .sepia => "#6F685C",
@@ -213,9 +390,24 @@ pub fn renderDocument(
             .sepia => "#8E3A1E",
         },
         switch (theme) {
+            .light => "rgba(142, 58, 30, 0.09)",
+            .dark => "rgba(226, 172, 103, 0.14)",
+            .sepia => "rgba(142, 58, 30, 0.10)",
+        },
+        switch (theme) {
+            .light => "rgba(142, 58, 30, 0.35)",
+            .dark => "rgba(226, 172, 103, 0.42)",
+            .sepia => "rgba(142, 58, 30, 0.35)",
+        },
+        switch (theme) {
             .light => "#E5E2DA",
             .dark => "#2E2C28",
             .sepia => "#E2DBCC",
+        },
+        switch (theme) {
+            .light => "#D4CFC3",
+            .dark => "#3F3C36",
+            .sepia => "#CFC6B4",
         },
     });
 
@@ -260,11 +452,30 @@ pub fn renderDocument(
                 try w.writeAll("</span></div>\n");
             }
 
-            const cls = if (sec.css_mode == .unified) "td-body td-unified" else "td-body";
+            const is_unified = sec.css_mode == .unified;
+            const is_raw = sec.css_mode == .dict_raw;
+            const use_editorial = is_unified or
+                (sec.css_mode == .dict_with_theme and sec.css.len == 0 and !hasInlineStyleTag(sec.html));
+
+            const cls = if (is_raw)
+                "td-body td-raw"
+            else if (is_unified)
+                "td-body td-editorial td-unified"
+            else if (use_editorial)
+                "td-body td-editorial"
+            else
+                "td-body";
             try w.print("<div class=\"{s}\">\n", .{cls});
 
-            const cleaned = try cleanBodyHtml(allocator, sec.html, sec.dict_id, sec.css_mode == .unified);
+            const cleaned = try cleanBodyHtml(allocator, sec.html, sec.dict_id, is_unified);
             defer allocator.free(cleaned);
+
+            if (use_editorial and sec.headword.len > 0 and !bodyHasHeading(cleaned)) {
+                try w.writeAll("<h1 class=\"td-hw\">");
+                try text.writeHtmlEscaped(w, sec.headword);
+                try w.writeAll("</h1>\n");
+            }
+
             try w.writeAll(cleaned);
 
             try w.writeAll("\n</div>\n</section>\n");
@@ -278,11 +489,14 @@ pub fn renderDocument(
 /// Remove `<link rel="stylesheet" ...>` tags (whose CSS is already inlined by the engine),
 /// normalize `bword://` links to `entry://`, and rewrite relative resource references
 /// (images, audio, fonts, `sound://`, `file://`) to `thedict-res://<dict_id>/<path>`.
+/// When `strip_inline_styles` is true (`CssMode.unified`), also removes `<style>` blocks,
+/// inline `style`/`bgcolor` attributes, and `<font color/face/size>` attributes so that
+/// `.td-editorial` can apply a consistent typographic hierarchy without `!important` overrides.
 fn cleanBodyHtml(
     allocator: Allocator,
     html: []const u8,
     dict_id: []const u8,
-    strip_inline_style_tags: bool,
+    strip_inline_styles: bool,
 ) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -308,7 +522,7 @@ fn cleanBodyHtml(
                     i = gt + 1;
                     continue;
                 }
-                if (strip_inline_style_tags and text.startsWithIgnoreCase(tag, "style")) {
+                if (strip_inline_styles and isTagName(tag, "style")) {
                     if (text.indexOfIgnoreCasePos(html, gt + 1, "</style>")) |end_style| {
                         i = end_style + "</style>".len;
                         continue;
@@ -322,7 +536,7 @@ fn cleanBodyHtml(
                 }
 
                 try out.append(allocator, '<');
-                try rewriteTagAttributes(allocator, &out, tag, dict_id);
+                try rewriteTagAttributes(allocator, &out, tag, dict_id, strip_inline_styles);
                 try out.append(allocator, '>');
                 i = gt + 1;
                 continue;
@@ -339,6 +553,114 @@ fn cleanBodyHtml(
     }
 
     return try out.toOwnedSlice(allocator);
+}
+
+fn isTagName(tag: []const u8, expected: []const u8) bool {
+    if (tag.len < expected.len) return false;
+    if (!std.ascii.eqlIgnoreCase(tag[0..expected.len], expected)) return false;
+    if (tag.len == expected.len) return true;
+    const next = tag[expected.len];
+    return isHtmlSpace(next) or next == '/';
+}
+
+/// Returns true if `html` contains an inline `<style>` tag (outside HTML comments).
+fn hasInlineStyleTag(html: []const u8) bool {
+    var i: usize = 0;
+    while (i < html.len) {
+        if (html[i] == '<' and i + 1 < html.len) {
+            if (std.mem.startsWith(u8, html[i..], "<!--")) {
+                const end_comment = std.mem.indexOfPos(u8, html, i + 4, "-->") orelse return false;
+                i = end_comment + 3;
+                continue;
+            }
+            if (findTagEnd(html, i + 1)) |gt| {
+                const tag = html[i + 1 .. gt];
+                if (isTagName(tag, "style")) return true;
+                i = gt + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+/// Returns true if `html` already renders a visible headword/heading (`<h1>`–`<h3>` or a
+/// common headword class token like `td-hw`, `sd-hw`, `hw`, `headword`, `dsl-hw`, `entry-title`).
+fn bodyHasHeading(html: []const u8) bool {
+    var i: usize = 0;
+    while (i < html.len) {
+        if (html[i] == '<' and i + 1 < html.len) {
+            if (std.mem.startsWith(u8, html[i..], "<!--")) {
+                const end_comment = std.mem.indexOfPos(u8, html, i + 4, "-->") orelse return false;
+                i = end_comment + 3;
+                continue;
+            }
+            if (findTagEnd(html, i + 1)) |gt| {
+                const tag = html[i + 1 .. gt];
+                if (tag.len > 0 and tag[0] != '/' and tag[0] != '!' and tag[0] != '?') {
+                    if (isTagName(tag, "h1") or isTagName(tag, "h2") or isTagName(tag, "h3")) {
+                        return true;
+                    }
+                    if (tagHasHeadwordClass(tag)) return true;
+                }
+                i = gt + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn tagHasHeadwordClass(tag: []const u8) bool {
+    var i: usize = 0;
+    while (i < tag.len and !isHtmlSpace(tag[i]) and tag[i] != '/') : (i += 1) {}
+
+    while (i < tag.len) {
+        while (i < tag.len and (isHtmlSpace(tag[i]) or tag[i] == '/')) : (i += 1) {}
+        if (i >= tag.len) break;
+
+        const name_start = i;
+        while (i < tag.len and !isHtmlSpace(tag[i]) and tag[i] != '=' and tag[i] != '/') : (i += 1) {}
+        const attr_name = tag[name_start..i];
+
+        while (i < tag.len and isHtmlSpace(tag[i])) : (i += 1) {}
+        if (i >= tag.len or tag[i] != '=') continue;
+        i += 1;
+        while (i < tag.len and isHtmlSpace(tag[i])) : (i += 1) {}
+        if (i >= tag.len) break;
+
+        var val_start = i;
+        var val_end = i;
+        if (tag[i] == '"' or tag[i] == '\'') {
+            const quote = tag[i];
+            i += 1;
+            val_start = i;
+            while (i < tag.len and tag[i] != quote) : (i += 1) {}
+            val_end = i;
+            if (i < tag.len) i += 1;
+        } else {
+            val_start = i;
+            while (i < tag.len and !isHtmlSpace(tag[i])) : (i += 1) {
+                if (tag[i] == '/' and i + 1 == tag.len) break;
+            }
+            val_end = i;
+        }
+
+        if (std.ascii.eqlIgnoreCase(attr_name, "class")) {
+            var it = std.mem.tokenizeAny(u8, tag[val_start..val_end], " \t\r\n");
+            while (it.next()) |cls| {
+                const hw_classes = [_][]const u8{
+                    "td-hw", "sd-hw", "hw", "headword", "dsl-hw", "entry-title",
+                };
+                for (hw_classes) |hc| {
+                    if (std.ascii.eqlIgnoreCase(cls, hc)) return true;
+                }
+            }
+        }
+    }
+    return false;
 }
 
 /// Find the closing `>` of an HTML tag, ignoring `>` inside quoted attribute values.
@@ -363,37 +685,49 @@ fn rewriteTagAttributes(
     out: *std.ArrayList(u8),
     tag: []const u8,
     dict_id: []const u8,
+    strip_inline_styles: bool,
 ) !void {
     // Copy tag name first
     var i: usize = 0;
     while (i < tag.len and !isHtmlSpace(tag[i]) and tag[i] != '/') : (i += 1) {}
-    try out.appendSlice(allocator, tag[0..i]);
+    const tag_name = tag[0..i];
+    const is_font_tag = std.ascii.eqlIgnoreCase(tag_name, "font");
+    try out.appendSlice(allocator, tag_name);
 
     while (i < tag.len) {
-        // Copy leading whitespace or trailing '/'
+        // Scan leading whitespace or trailing '/'
         const ws_start = i;
         while (i < tag.len and (isHtmlSpace(tag[i]) or tag[i] == '/')) : (i += 1) {}
-        try out.appendSlice(allocator, tag[ws_start..i]);
-        if (i >= tag.len) break;
+        const ws_end = i;
+        if (i >= tag.len) {
+            try out.appendSlice(allocator, tag[ws_start..ws_end]);
+            break;
+        }
 
         // Read attribute name
         const name_start = i;
         while (i < tag.len and !isHtmlSpace(tag[i]) and tag[i] != '=' and tag[i] != '/') : (i += 1) {}
         const attr_name = tag[name_start..i];
-        try out.appendSlice(allocator, attr_name);
 
         // Skip whitespace before '='
         const eq_ws_start = i;
         while (i < tag.len and isHtmlSpace(tag[i])) : (i += 1) {}
         if (i >= tag.len or tag[i] != '=') {
+            try out.appendSlice(allocator, tag[ws_start..ws_end]);
+            try out.appendSlice(allocator, attr_name);
             try out.appendSlice(allocator, tag[eq_ws_start..i]);
             continue;
         }
-        // Copy whitespace + '='
+        // Scan whitespace + '='
         i += 1;
         while (i < tag.len and isHtmlSpace(tag[i])) : (i += 1) {}
-        try out.appendSlice(allocator, tag[eq_ws_start..i]);
-        if (i >= tag.len) break;
+        const eq_ws_end = i;
+        if (i >= tag.len) {
+            try out.appendSlice(allocator, tag[ws_start..ws_end]);
+            try out.appendSlice(allocator, attr_name);
+            try out.appendSlice(allocator, tag[eq_ws_start..eq_ws_end]);
+            break;
+        }
 
         // Read attribute value
         var quote: u8 = 0;
@@ -413,6 +747,17 @@ fn rewriteTagAttributes(
             }
             val_end = i;
         }
+
+        const skip_attr = strip_inline_styles and (std.ascii.eqlIgnoreCase(attr_name, "style") or
+            std.ascii.eqlIgnoreCase(attr_name, "bgcolor") or
+            (is_font_tag and (std.ascii.eqlIgnoreCase(attr_name, "color") or
+                std.ascii.eqlIgnoreCase(attr_name, "face") or
+                std.ascii.eqlIgnoreCase(attr_name, "size"))));
+        if (skip_attr) continue;
+
+        try out.appendSlice(allocator, tag[ws_start..ws_end]);
+        try out.appendSlice(allocator, attr_name);
+        try out.appendSlice(allocator, tag[eq_ws_start..eq_ws_end]);
 
         const raw_val = tag[val_start..val_end];
         const is_src = std.ascii.eqlIgnoreCase(attr_name, "src") or
@@ -591,9 +936,9 @@ fn hasResourceExtension(url: []const u8) bool {
     var path = url;
     if (std.mem.indexOfAny(u8, path, "?#")) |idx| path = path[0..idx];
     const exts = [_][]const u8{
-        ".png",   ".jpg",  ".jpeg", ".gif",  ".bmp", ".webp", ".svg",
-        ".mp3",   ".wav",  ".ogg",  ".m4a",  ".aac", ".spx",
-        ".mp4",   ".webm", ".woff", ".woff2", ".ttf", ".otf",
+        ".png",  ".jpg",  ".jpeg",  ".gif", ".bmp", ".webp", ".svg",
+        ".mp3",  ".wav",  ".ogg",   ".m4a", ".aac", ".spx",  ".mp4",
+        ".webm", ".woff", ".woff2", ".ttf", ".otf",
     };
     for (exts) |ext| {
         if (text.endsWithIgnoreCase(path, ext)) return true;
@@ -701,4 +1046,175 @@ test "cleanBodyHtml handles unescaped < with apostrophe before <img> and self-cl
         "<img src=thedict-res://demo/diagram.png/><img src=thedict-res://demo/images/chart.png/>",
         self_closing,
     );
+}
+
+test "renderDocument applies .td-editorial automatically when css is empty and skips when css is present" {
+    const gpa = std.testing.allocator;
+
+    // Case 1: has_css == false (css.len == 0, no inline <style>) -> .td-editorial + auto .td-hw
+    const unstyled = try renderDocument(gpa, &.{.{
+        .dict_id = "sd-plain",
+        .dict_title = "Plain StarDict",
+        .headword = "Abaft & Aft",
+        .html = "<div class=\"sd-plain\">Toward the stern.</div>",
+        .css = "",
+        .css_mode = .dict_with_theme,
+    }}, .light, 1.0);
+    defer gpa.free(unstyled);
+
+    try std.testing.expect(std.mem.indexOf(u8, unstyled, "<div class=\"td-body td-editorial\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, unstyled, "<h1 class=\"td-hw\">Abaft &amp; Aft</h1>") != null);
+
+    // Case 2: has_css == true -> keeps custom CSS, no .td-editorial, no synthetic .td-hw
+    const styled = try renderDocument(gpa, &.{.{
+        .dict_id = "custom",
+        .dict_title = "Custom Dict",
+        .headword = "Abaft",
+        .html = "<div class=\"entry\">Toward the stern.</div>",
+        .css = ".entry { font-family: Georgia; }",
+        .css_mode = .dict_with_theme,
+    }}, .light, 1.0);
+    defer gpa.free(styled);
+
+    try std.testing.expect(std.mem.indexOf(u8, styled, "<div class=\"td-body\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, styled, "td-body td-editorial") == null);
+    try std.testing.expect(std.mem.indexOf(u8, styled, "<h1 class=\"td-hw\">") == null);
+    try std.testing.expect(std.mem.indexOf(u8, styled, "<style data-dict-css=\"custom\">") != null);
+
+    // Case 3: css.len == 0 but inline <style> in HTML -> does not force .td-editorial
+    const inline_styled = try renderDocument(gpa, &.{.{
+        .dict_id = "inline",
+        .dict_title = "Inline Styled",
+        .headword = "Abaft",
+        .html = "<style>.x{color:navy;}</style><div class=\"x\">Toward the stern.</div>",
+        .css = "",
+        .css_mode = .dict_with_theme,
+    }}, .light, 1.0);
+    defer gpa.free(inline_styled);
+
+    try std.testing.expect(std.mem.indexOf(u8, inline_styled, "<div class=\"td-body\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, inline_styled, "td-body td-editorial") == null);
+}
+
+test "renderDocument unified mode strips inline styles and preserves editorial hierarchy" {
+    const gpa = std.testing.allocator;
+    const html = try renderDocument(gpa, &.{.{
+        .dict_id = "legacy",
+        .dict_title = "Legacy MDict",
+        .headword = "Serendipity",
+        .html =
+        \\<style>.def { color: red; }</style>
+        \\<div class="hw" style="color: blue; font-family: Arial">Serendipity</div>
+        \\<span class="pos" style="background: yellow">noun</span>
+        \\<span class="ipa" bgcolor="#fff">/ˌsɛrənˈdɪpɪti/</span>
+        \\<font color="green" face="Comic Sans" size="5">Finding good things by chance.</font>
+        \\<a href="entry://luck" style="color: purple">luck</a>
+        ,
+        .css = ".hw { font-size: 99px; }",
+        .css_mode = .unified,
+    }}, .sepia, 1.15);
+    defer gpa.free(html);
+
+    // Uses editorial + unified classes, omits dictionary CSS
+    try std.testing.expect(std.mem.indexOf(u8, html, "<div class=\"td-body td-editorial td-unified\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "data-dict-css=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, ".hw { font-size: 99px; }") == null);
+    // Does not flatten everything with !important
+    try std.testing.expect(std.mem.indexOf(u8, html, "color: inherit !important") == null);
+    // Strips <style>, inline style, bgcolor, and <font> presentational attrs
+    try std.testing.expect(std.mem.indexOf(u8, html, "color: red") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "color: blue") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "background: yellow") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "bgcolor=") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "Comic Sans") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "color: purple") == null);
+    // Preserves semantic structure and entry:// link
+    try std.testing.expect(std.mem.indexOf(u8, html, "<div class=\"hw\">Serendipity</div>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<span class=\"pos\">noun</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<a href=\"entry://luck\">luck</a>") != null);
+    // Body already has class="hw" -> no duplicate .td-hw
+    try std.testing.expect(std.mem.indexOf(u8, html, "<h1 class=\"td-hw\">") == null);
+}
+
+test "renderDocument dict_raw mode uses .td-raw and avoids editorial or app overrides" {
+    const gpa = std.testing.allocator;
+    const html = try renderDocument(gpa, &.{.{
+        .dict_id = "rawdict",
+        .dict_title = "Raw Dict",
+        .headword = "Raw",
+        .html = "<div class=\"w1913\"><p>Body</p></div>",
+        .css = ".w1913 { padding: 24px; }",
+        .css_mode = .dict_raw,
+    }}, .light, 1.0);
+    defer gpa.free(html);
+
+    try std.testing.expect(std.mem.indexOf(u8, html, "<div class=\"td-body td-raw\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "td-editorial") != null); // defined in stylesheet
+    try std.testing.expect(std.mem.indexOf(u8, html, "td-body td-editorial") == null); // NOT applied to body
+    try std.testing.expect(std.mem.indexOf(u8, html, "<h1 class=\"td-hw\">") == null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<style data-dict-css=\"rawdict\">") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, ".td-body:not(.td-raw) .w1913") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, ".td-body:not(.td-raw) a") != null);
+}
+
+test "renderDocument emits theme tokens for light, dark, and sepia" {
+    const gpa = std.testing.allocator;
+    const sec = RenderSection{
+        .dict_id = "dsl-uk",
+        .dict_title = "DSL",
+        .headword = "cat",
+        .html = "<div class=\"dsl-entry\"><div class=\"dsl-m dsl-m1\"><span class=\"dsl-t\">[kæt]</span> кіт</div></div>",
+        .css = "",
+        .css_mode = .dict_with_theme,
+    };
+
+    const light = try renderDocument(gpa, &.{sec}, .light, 1.0);
+    defer gpa.free(light);
+    try std.testing.expect(std.mem.indexOf(u8, light, "data-theme=\"light\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, light, "color-scheme: light;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, light, "--td-bg: #FFFFFF;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, light, "--td-accent: #8E3A1E;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, light, "<h1 class=\"td-hw\">cat</h1>") != null);
+
+    const dark = try renderDocument(gpa, &.{sec}, .dark, 1.25);
+    defer gpa.free(dark);
+    try std.testing.expect(std.mem.indexOf(u8, dark, "data-theme=\"dark\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dark, "color-scheme: dark;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dark, "class=\"night night_mode\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dark, "--td-bg: #141413;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dark, "--td-accent: #E2AC67;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, dark, "--td-scale: 1.25;") != null);
+
+    const sepia = try renderDocument(gpa, &.{sec}, .sepia, 0.9);
+    defer gpa.free(sepia);
+    try std.testing.expect(std.mem.indexOf(u8, sepia, "data-theme=\"sepia\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sepia, "color-scheme: light;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sepia, "--td-bg: #F6F2E9;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, sepia, "--td-quote-border: #CFC6B4;") != null);
+}
+
+test "renderDocument skips duplicate .td-hw when body already contains heading or headword class" {
+    const gpa = std.testing.allocator;
+
+    const xdxf = try renderDocument(gpa, &.{.{
+        .dict_id = "sd-x",
+        .dict_title = "XDXF",
+        .headword = "Abaft",
+        .html = "<div class=\"sd-xdxf\"><div class=\"sd-hw\">Abaft</div><span class=\"def\">Stern</span></div>",
+        .css = "",
+        .css_mode = .dict_with_theme,
+    }}, .light, 1.0);
+    defer gpa.free(xdxf);
+    try std.testing.expect(std.mem.indexOf(u8, xdxf, "<h1 class=\"td-hw\">") == null);
+
+    const h2_entry = try renderDocument(gpa, &.{.{
+        .dict_id = "slob-plain",
+        .dict_title = "Slob",
+        .headword = "Anchor",
+        .html = "<h2>Anchor</h2><p>A heavy device.</p>",
+        .css = "",
+        .css_mode = .dict_with_theme,
+    }}, .light, 1.0);
+    defer gpa.free(h2_entry);
+    try std.testing.expect(std.mem.indexOf(u8, h2_entry, "<h1 class=\"td-hw\">") == null);
 }
