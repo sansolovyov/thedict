@@ -5,6 +5,7 @@ pub const text = @import("text.zig");
 pub const fs_util = @import("fs_util.zig");
 pub const dict_db = @import("dict_db.zig");
 pub const morphology = @import("morphology.zig");
+pub const pronunciation = @import("pronunciation.zig");
 pub const render = @import("render.zig");
 pub const library = @import("library.zig");
 pub const mdict = @import("importers/mdict.zig");
@@ -24,6 +25,7 @@ test {
     _ = fs_util;
     _ = dict_db;
     _ = morphology;
+    _ = pronunciation;
     _ = render;
     _ = library;
     _ = mdict;

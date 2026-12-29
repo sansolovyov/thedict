@@ -100,6 +100,7 @@ public final class DictionaryStore {
 
     public let library: TheDictLibrary
     public let syncCoordinator: SyncCoordinator
+    public let pronunciation: PronunciationAudioService
     private let userDefaults: UserDefaults
     private var searchTask: Task<Void, Never>?
     private var indexingTask: Task<Void, Never>?
@@ -118,6 +119,7 @@ public final class DictionaryStore {
     ) {
         self.library = library
         self.syncCoordinator = syncCoordinator ?? SyncCoordinator(library: library)
+        self.pronunciation = PronunciationAudioService(library: library, userDefaults: userDefaults)
         self.userDefaults = userDefaults
         self.selectedScope = SearchScope(rawFilter: userDefaults.string(forKey: Self.selectedScopeKey))
         if let rawSync = userDefaults.string(forKey: Self.syncProviderKey),
@@ -599,6 +601,7 @@ public final class DictionaryStore {
     }
 
     public func closeArticle() {
+        pronunciation.stop()
         currentLookup = nil
         temporaryScopeOverride = nil
         collapsedDictIds.removeAll()

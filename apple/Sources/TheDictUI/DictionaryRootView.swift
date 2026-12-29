@@ -20,6 +20,8 @@ public struct DictionaryRootView: View {
     @State private var pendingImportMode: ImportPickerMode?
     @State private var activeSectionDictId: String?
     @State private var scrollRequest: ArticleScrollRequest?
+    @State private var speakMenuRequest: PronunciationSpeakRequest?
+    @State private var voicePickerDictId: String?
     @FocusState private var searchFocused: Bool
 
     private enum ImportPickerMode {
@@ -57,6 +59,7 @@ public struct DictionaryRootView: View {
                 contentArea
             }
             .onChange(of: store.currentLookup?.query) { _, _ in
+                store.pronunciation.stop()
                 activeSectionDictId = store.currentLookup?.sections.first?.dictId
                 scrollRequest = nil
             }
@@ -141,6 +144,55 @@ public struct DictionaryRootView: View {
                 Button("OK", role: .cancel) { store.errorMessage = nil }
             } message: {
                 Text(store.errorMessage ?? "")
+            }
+            .confirmationDialog(
+                "Pronunciation",
+                isPresented: Binding(
+                    get: { speakMenuRequest != nil },
+                    set: { if !$0 { speakMenuRequest = nil } }
+                ),
+                presenting: speakMenuRequest
+            ) { req in
+                Button("Pronounce Slowly") {
+                    store.pronunciation.handleSpeakRequest(
+                        PronunciationSpeakRequest(
+                            dictId: req.dictId,
+                            headword: req.headword,
+                            languageHint: req.languageHint,
+                            audioUrl: req.audioUrl,
+                            slow: true
+                        )
+                    )
+                }
+                Button("Voice & Language for Dictionary…") {
+                    voicePickerDictId = req.dictId
+                }
+                if store.pronunciation.preference(for: req.dictId).isDisabled {
+                    Button("Enable TTS for Dictionary") {
+                        store.pronunciation.setPreference(.auto, for: req.dictId)
+                    }
+                } else {
+                    Button("Disable TTS for Dictionary", role: .destructive) {
+                        store.pronunciation.setPreference(.disabled, for: req.dictId)
+                    }
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { req in
+                let title = store.dictionaries.first(where: { $0.id == req.dictId })?.shortTitle ?? req.dictId
+                Text("\(req.headword) · \(title)")
+            }
+            .sheet(isPresented: Binding(
+                get: { voicePickerDictId != nil },
+                set: { if !$0 { voicePickerDictId = nil } }
+            )) {
+                if let dictId = voicePickerDictId {
+                    DictionaryVoicePickerSheet(
+                        dictId: dictId,
+                        dictTitle: store.dictionaries.first(where: { $0.id == dictId })?.title ?? dictId,
+                        dictIndexLanguage: store.dictionaries.first(where: { $0.id == dictId })?.indexLanguage ?? "",
+                        pronunciation: store.pronunciation
+                    )
+                }
             }
         }
     }
@@ -602,21 +654,58 @@ public struct DictionaryRootView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let lookup = store.currentLookup {
             #if canImport(WebKit)
-            ArticleWebView(
-                html: lookup.html,
-                library: store.library,
-                collapsedDictIds: store.collapsedDictIds,
-                scrollRequest: scrollRequest,
-                onNavigateWord: { targetWord in
-                    Task { await store.openWord(targetWord) }
-                },
-                onActiveSectionChange: { dictId in
-                    activeSectionDictId = dictId
-                },
-                onSectionToggle: { dictId, collapsed in
-                    store.setDictionaryCollapsed(dictId, collapsed: collapsed)
+            VStack(spacing: 0) {
+                if let banner = store.pronunciation.statusBanner, !banner.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "speaker.slash")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text(banner)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Spacer(minLength: 4)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(.quaternary.opacity(0.45))
                 }
-            )
+                ArticleWebView(
+                    html: lookup.html,
+                    library: store.library,
+                    collapsedDictIds: store.collapsedDictIds,
+                    scrollRequest: scrollRequest,
+                    speakingDictId: store.pronunciation.speakingDictId,
+                    ttsAvailability: store.pronunciation.ttsAvailabilityMap(
+                        for: lookup.sections,
+                        dictionaries: store.dictionaries
+                    ),
+                    onNavigateWord: { targetWord in
+                        Task { await store.openWord(targetWord) }
+                    },
+                    onActiveSectionChange: { dictId in
+                        activeSectionDictId = dictId
+                    },
+                    onSectionToggle: { dictId, collapsed in
+                        store.setDictionaryCollapsed(dictId, collapsed: collapsed)
+                    },
+                    onPlayAudioResource: { dictId, resourcePath in
+                        let section = lookup.sections.first(where: { $0.dictId == dictId })
+                        store.pronunciation.playAudioResource(
+                            dictId: dictId,
+                            resourcePath: resourcePath,
+                            fallbackWord: section?.headword ?? lookup.query,
+                            fallbackLanguageHint: section?.indexLanguage ?? ""
+                        )
+                    },
+                    onSpeakRequest: { request in
+                        store.pronunciation.handleSpeakRequest(request)
+                    },
+                    onSpeakMenuRequest: { request in
+                        speakMenuRequest = request
+                    }
+                )
+            }
             #else
             ScrollView {
                 Text(lookup.entries.map(\.snippet).joined(separator: "\n\n"))
@@ -1184,6 +1273,34 @@ private struct DictionariesManagerView: View {
                 }
                 .pickerStyle(.menu)
                 .font(.caption)
+
+                HStack {
+                    Text("Pronunciation TTS")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Menu {
+                        Button("Auto (\(dict.indexLanguage.isEmpty ? "Detect" : dict.indexLanguage))") {
+                            store.pronunciation.setPreference(.auto, for: dict.id)
+                        }
+                        Divider()
+                        ForEach(store.pronunciation.availableLanguages()) { opt in
+                            Button {
+                                store.pronunciation.setPreference(.language(opt.code), for: dict.id)
+                            } label: {
+                                Text(opt.hasEnhancedOrPremium ? "\(opt.displayName) ★" : opt.displayName)
+                            }
+                        }
+                        Divider()
+                        Button("Disabled", role: .destructive) {
+                            store.pronunciation.setPreference(.disabled, for: dict.id)
+                        }
+                    } label: {
+                        Text(voicePreferenceLabel(for: dict))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                }
             }
             .padding(.vertical, 4)
             .swipeActions {
@@ -1212,6 +1329,112 @@ private struct DictionariesManagerView: View {
         case .dictWithTheme: return "Dict + Theme"
         case .unified: return "Unified"
         case .dictRaw: return "Original CSS"
+        }
+    }
+
+    private func voicePreferenceLabel(for dict: DictionaryInfo) -> String {
+        switch store.pronunciation.preference(for: dict.id) {
+        case .auto:
+            if !dict.indexLanguage.isEmpty {
+                return "Auto (\(dict.indexLanguage))"
+            }
+            return "Auto"
+        case .disabled:
+            return "Disabled"
+        case .language(let code), .voice(_, let code):
+            return PronunciationLanguage.displayName(forLanguageCode: code)
+        }
+    }
+}
+
+// MARK: - Dictionary Voice Picker Sheet
+
+private struct DictionaryVoicePickerSheet: View {
+    let dictId: String
+    let dictTitle: String
+    let dictIndexLanguage: String
+    let pronunciation: PronunciationAudioService
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    Button {
+                        pronunciation.setPreference(.auto, for: dictId)
+                        dismiss()
+                    } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Automatic")
+                                    .foregroundStyle(.primary)
+                                Text(dictIndexLanguage.isEmpty
+                                     ? "Detect from headword"
+                                     : "Use dictionary metadata (\(dictIndexLanguage))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if case .auto = pronunciation.preference(for: dictId) {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+
+                    Button(role: .destructive) {
+                        pronunciation.setPreference(.disabled, for: dictId)
+                        dismiss()
+                    } label: {
+                        HStack {
+                            Text("Disable Offline TTS")
+                            Spacer()
+                            if pronunciation.preference(for: dictId).isDisabled {
+                                Image(systemName: "checkmark")
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                        }
+                    }
+                } header: {
+                    Text(dictTitle)
+                } footer: {
+                    Text("★ indicates an Enhanced or Premium neural voice installed on this device.")
+                }
+
+                Section("Installed Languages") {
+                    let currentCode = pronunciation.preference(for: dictId).languageCode
+                    ForEach(pronunciation.availableLanguages()) { opt in
+                        Button {
+                            pronunciation.setPreference(.language(opt.code), for: dictId)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                Text(opt.displayName)
+                                    .foregroundStyle(.primary)
+                                if opt.hasEnhancedOrPremium {
+                                    Text("★")
+                                        .font(.caption)
+                                        .foregroundStyle(.orange)
+                                }
+                                Spacer()
+                                Text(opt.code)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                if currentCode?.caseInsensitiveCompare(opt.code) == .orderedSame {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(Color.accentColor)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Pronunciation Voice")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
         }
     }
 }

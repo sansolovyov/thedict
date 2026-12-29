@@ -35,6 +35,8 @@ pub const DictMeta = struct {
     short_title: []u8,
     description: []u8,
     source_format: []u8,
+    index_language: []u8,
+    contents_language: []u8,
     entry_count: i64,
     headword_count: i64,
     has_css: bool,
@@ -45,6 +47,8 @@ pub const DictMeta = struct {
         allocator.free(self.short_title);
         allocator.free(self.description);
         allocator.free(self.source_format);
+        allocator.free(self.index_language);
+        allocator.free(self.contents_language);
         self.* = undefined;
     }
 };
@@ -351,6 +355,10 @@ pub const Reader = struct {
         errdefer self.allocator.free(description);
         var source_format: []u8 = try self.allocator.dupe(u8, "native");
         errdefer self.allocator.free(source_format);
+        var index_language: []u8 = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(index_language);
+        var contents_language: []u8 = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(contents_language);
         var entry_count: i64 = 0;
         var headword_count: i64 = 0;
         var has_css = false;
@@ -380,6 +388,14 @@ pub const Reader = struct {
                 const next = try self.allocator.dupe(u8, v);
                 self.allocator.free(source_format);
                 source_format = next;
+            } else if (std.mem.eql(u8, k, "index_language")) {
+                const next = try self.allocator.dupe(u8, v);
+                self.allocator.free(index_language);
+                index_language = next;
+            } else if (std.mem.eql(u8, k, "contents_language")) {
+                const next = try self.allocator.dupe(u8, v);
+                self.allocator.free(contents_language);
+                contents_language = next;
             } else if (std.mem.eql(u8, k, "entry_count")) {
                 entry_count = std.fmt.parseInt(i64, v, 10) catch 0;
             } else if (std.mem.eql(u8, k, "headword_count")) {
@@ -401,6 +417,8 @@ pub const Reader = struct {
             .short_title = short_title,
             .description = description,
             .source_format = source_format,
+            .index_language = index_language,
+            .contents_language = contents_language,
             .entry_count = entry_count,
             .headword_count = headword_count,
             .has_css = has_css,

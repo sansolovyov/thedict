@@ -1,6 +1,7 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const text = @import("text.zig");
+const pronunciation = @import("pronunciation.zig");
 
 pub const Theme = enum(i32) {
     light = 0,
@@ -46,6 +47,7 @@ pub const RenderSection = struct {
     css: []const u8,
     css_mode: CssMode,
     lemma_for: ?[]const u8 = null,
+    index_language: []const u8 = "",
 };
 
 /// Render one or more dictionary articles into a single self-contained HTML5 document
@@ -229,6 +231,129 @@ pub fn renderDocumentWithFooter(
         \\  margin-top: 16px;
         \\  padding-top: 14px;
         \\  border-top: 1px dashed var(--td-border);
+        \\}}
+        \\/* Pronunciation bar, speaker button, and LookUp-style tips pill */
+        \\.td-pron-bar {{
+        \\  display: flex;
+        \\  flex-wrap: wrap;
+        \\  align-items: flex-start;
+        \\  gap: 8px;
+        \\  margin: 4px 0 12px;
+        \\  font-family: var(--td-sans);
+        \\}}
+        \\.td-pron-bar.td-pron-hidden {{
+        \\  display: none;
+        \\}}
+        \\.td-pron-speak {{
+        \\  display: inline-flex;
+        \\  align-items: center;
+        \\  justify-content: center;
+        \\  width: 30px;
+        \\  height: 30px;
+        \\  padding: 0;
+        \\  border-radius: 999px;
+        \\  border: 1px solid var(--td-border);
+        \\  background: var(--td-surface);
+        \\  color: var(--td-accent);
+        \\  cursor: pointer;
+        \\  flex-shrink: 0;
+        \\  user-select: none;
+        \\  -webkit-user-select: none;
+        \\  -webkit-touch-callout: none;
+        \\  transition: transform 0.12s ease, background 0.15s ease, border-color 0.15s ease;
+        \\}}
+        \\.td-pron-speak:active {{
+        \\  transform: scale(0.93);
+        \\}}
+        \\.td-pron-speak.td-pron-speaking {{
+        \\  background: var(--td-accent);
+        \\  border-color: var(--td-accent);
+        \\  color: var(--td-bg);
+        \\}}
+        \\.td-pron-speak.td-pron-unavailable {{
+        \\  opacity: 0.42;
+        \\  color: var(--td-fg-muted);
+        \\}}
+        \\.td-pron-speak svg {{
+        \\  width: 15px;
+        \\  height: 15px;
+        \\  display: block;
+        \\}}
+        \\.td-pron-tip {{
+        \\  flex: 1 1 auto;
+        \\  min-width: 0;
+        \\}}
+        \\.td-pron-pill {{
+        \\  display: inline-flex;
+        \\  flex-wrap: wrap;
+        \\  align-items: center;
+        \\  gap: 6px;
+        \\  min-height: 30px;
+        \\  padding: 4px 11px;
+        \\  border-radius: 999px;
+        \\  border: 1px solid var(--td-border);
+        \\  background: var(--td-surface);
+        \\  color: var(--td-fg-secondary);
+        \\  font-size: 13px;
+        \\  line-height: 1.3;
+        \\  list-style: none;
+        \\  cursor: pointer;
+        \\  user-select: none;
+        \\  -webkit-user-select: none;
+        \\}}
+        \\.td-pron-pill::-webkit-details-marker {{
+        \\  display: none;
+        \\}}
+        \\.td-pron-label {{
+        \\  font-size: 10px;
+        \\  font-weight: 700;
+        \\  letter-spacing: 0.05em;
+        \\  text-transform: uppercase;
+        \\  color: var(--td-accent);
+        \\}}
+        \\.td-pron-ipa {{
+        \\  color: var(--td-fg);
+        \\  font-weight: 500;
+        \\}}
+        \\.td-pron-sep {{
+        \\  color: var(--td-fg-muted);
+        \\}}
+        \\.td-pron-respell {{
+        \\  color: var(--td-fg-muted);
+        \\  font-size: 12.5px;
+        \\}}
+        \\.td-pron-card {{
+        \\  margin-top: 6px;
+        \\  padding: 8px 12px;
+        \\  border-radius: 10px;
+        \\  border: 1px solid var(--td-border);
+        \\  background: var(--td-surface);
+        \\  font-size: 13px;
+        \\  line-height: 1.45;
+        \\  color: var(--td-fg-secondary);
+        \\}}
+        \\.td-pron-row + .td-pron-row {{
+        \\  margin-top: 5px;
+        \\  padding-top: 5px;
+        \\  border-top: 1px solid var(--td-border);
+        \\}}
+        \\.td-pron-breakdown {{
+        \\  font-size: 14px;
+        \\  letter-spacing: 0.02em;
+        \\  color: var(--td-fg);
+        \\}}
+        \\.td-pron-stress {{
+        \\  font-weight: 700;
+        \\  color: var(--td-accent);
+        \\}}
+        \\.td-pron-dot {{
+        \\  margin: 0 3px;
+        \\  color: var(--td-fg-muted);
+        \\}}
+        \\.td-pron-hint {{
+        \\  margin-top: 4px;
+        \\  font-size: 11px;
+        \\  color: var(--td-fg-muted);
         \\}}
         \\/* Minimal universal media safety (applies in all modes including dict_raw) */
         \\.td-body img {{ max-width: 100%; height: auto; }}
@@ -610,20 +735,46 @@ pub fn renderDocumentWithFooter(
                 "td-body td-editorial"
             else
                 "td-body";
+
+            // Pre-clean all entries in this dictionary group so we can extract pronunciation
+            // metadata (IPA + bundled audio URLs) and render the isolated `.td-pron-bar`.
+            const cleaned_entries = try allocator.alloc([]u8, group.len);
+            defer {
+                for (cleaned_entries) |c| allocator.free(c);
+                allocator.free(cleaned_entries);
+            }
+            @memset(cleaned_entries, &.{});
+            for (group, 0..) |sec, ei| {
+                cleaned_entries[ei] = try cleanBodyHtml(allocator, sec.html, sec.dict_id, is_unified);
+            }
+
+            var pron_info = try pronunciation.extractFromHtml(allocator, cleaned_entries[0], first.index_language);
+            defer pron_info.deinit(allocator);
+
+            const has_auto_hw = use_editorial and first.headword.len > 0 and !bodyHasHeading(cleaned_entries[0]);
+
+            // When the dictionary renders its own heading (or in dict_raw), place `.td-pron-bar`
+            // right above `.td-body` so dictionary CSS cannot override the pill's layout.
+            if (first.headword.len > 0 and !has_auto_hw) {
+                try writePronunciationBar(w, first.dict_id, first.headword, first.index_language, &pron_info);
+            }
+
             try w.print("<div class=\"{s}\">\n", .{cls});
 
-            for (group) |sec| {
+            for (group, 0..) |sec, ei| {
                 if (group.len > 1) {
                     try w.writeAll("<div class=\"td-entry\">\n");
                 }
 
-                const cleaned = try cleanBodyHtml(allocator, sec.html, sec.dict_id, is_unified);
-                defer allocator.free(cleaned);
+                const cleaned = cleaned_entries[ei];
 
                 if (use_editorial and sec.headword.len > 0 and !bodyHasHeading(cleaned)) {
                     try w.writeAll("<h1 class=\"td-hw\">");
                     try text.writeHtmlEscaped(w, sec.headword);
                     try w.writeAll("</h1>\n");
+                    if (ei == 0) {
+                        try writePronunciationBar(w, first.dict_id, first.headword, first.index_language, &pron_info);
+                    }
                 }
 
                 try w.writeAll(cleaned);
@@ -656,6 +807,80 @@ pub fn renderDocumentWithFooter(
 
     try w.writeAll("</main>\n</body>\n</html>\n");
     return try out.toOwnedSlice();
+}
+
+/// Public wrapper around `cleanBodyHtml` used by `library.zig` to extract section metadata.
+pub fn cleanBodyHtmlPublic(
+    allocator: Allocator,
+    html: []const u8,
+    dict_id: []const u8,
+    strip_inline_styles: bool,
+) ![]u8 {
+    return cleanBodyHtml(allocator, html, dict_id, strip_inline_styles);
+}
+
+fn writePronunciationBar(
+    w: anytype,
+    dict_id: []const u8,
+    headword: []const u8,
+    index_language: []const u8,
+    info: *const pronunciation.PronunciationInfo,
+) !void {
+    const norm_lang = pronunciation.normalizeLanguageCode(index_language);
+    const primary_audio: []const u8 = if (info.audio_urls.len > 0) info.audio_urls[0] else "";
+
+    try w.writeAll("<div class=\"td-pron-bar\" data-dict-id=\"");
+    try text.writeHtmlEscaped(w, dict_id);
+    try w.writeAll("\" data-headword=\"");
+    try text.writeHtmlEscaped(w, headword);
+    try w.writeAll("\" data-lang=\"");
+    try text.writeHtmlEscaped(w, norm_lang);
+    try w.writeAll("\" data-audio=\"");
+    try text.writeHtmlEscaped(w, primary_audio);
+    try w.writeAll("\">");
+
+    try w.writeAll("<button type=\"button\" class=\"td-pron-speak\" aria-label=\"Pronounce ");
+    try text.writeHtmlEscaped(w, headword);
+    try w.print("\" data-has-audio=\"{s}\">", .{if (primary_audio.len > 0) "true" else "false"});
+    // Crisp inline speaker SVG (inherits currentColor)
+    try w.writeAll(
+        \\<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>
+    );
+    try w.writeAll("</button>");
+
+    if (info.items.len > 0) {
+        const primary = info.items[0];
+        try w.writeAll("<details class=\"td-pron-tip\"><summary class=\"td-pron-pill\">");
+        if (primary.label) |lbl| {
+            try w.writeAll("<span class=\"td-pron-label\">");
+            try text.writeHtmlEscaped(w, lbl);
+            try w.writeAll("</span>");
+        }
+        try w.writeAll("<span class=\"td-pron-ipa\">");
+        try text.writeHtmlEscaped(w, primary.ipa);
+        try w.writeAll("</span>");
+        if (primary.respelling) |resp| {
+            try w.writeAll("<span class=\"td-pron-sep\" aria-hidden=\"true\">·</span><span class=\"td-pron-respell\">");
+            try text.writeHtmlEscaped(w, resp);
+            try w.writeAll("</span>");
+        }
+        try w.writeAll("</summary><div class=\"td-pron-card\">");
+        for (info.items) |item| {
+            try w.writeAll("<div class=\"td-pron-row\">");
+            if (item.label) |lbl| {
+                try w.writeAll("<span class=\"td-pron-label\">");
+                try text.writeHtmlEscaped(w, lbl);
+                try w.writeAll("</span> ");
+            }
+            try w.writeAll("<span class=\"td-pron-breakdown\">");
+            try pronunciation.writeBreakdownHtml(w, item.ipa, item.respelling);
+            try w.writeAll("</span></div>");
+        }
+        try w.writeAll("<div class=\"td-pron-hint\">Hold speaker for slow pronunciation or voice settings</div>");
+        try w.writeAll("</div></details>");
+    }
+
+    try w.writeAll("</div>\n");
 }
 
 /// Remove `<link rel="stylesheet" ...>` tags (whose CSS is already inlined by the engine),
@@ -1485,5 +1710,29 @@ test "renderDocument multi-dictionary emits collapsible details cards with uniqu
     const first_css = std.mem.indexOf(u8, html, "data-dict-css=\"w1913\"").?;
     try std.testing.expect(std.mem.indexOfPos(u8, html, first_css + 1, "data-dict-css=\"w1913\"") == null);
     // Zero JS in render.zig output
+    try std.testing.expect(std.mem.indexOf(u8, html, "<script") == null);
+}
+
+test "renderDocument emits isolated pronunciation bar with IPA pill, respelling, and audio attr" {
+    const gpa = std.testing.allocator;
+
+    const html = try renderDocument(gpa, &.{.{
+        .dict_id = "en-dict",
+        .dict_title = "English Dict",
+        .headword = "serendipity",
+        .html = "<div class=\"dsl-entry\"><span class=\"dsl-t\">[ˌsɛr.ənˈdɪp.ɪ.ti]</span> <a href=\"sound://audio/serendipity.mp3\">play</a></div>",
+        .css = "",
+        .css_mode = .dict_with_theme,
+        .index_language = "English",
+    }}, .light, 1.0);
+    defer gpa.free(html);
+
+    try std.testing.expect(std.mem.indexOf(u8, html, "class=\"td-pron-bar\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "data-lang=\"en\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "data-audio=\"thedict-res://en-dict/audio/serendipity.mp3\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "data-has-audio=\"true\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<span class=\"td-pron-ipa\">[ˌsɛr.ənˈdɪp.ɪ.ti]</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<span class=\"td-pron-respell\">sehr-uhn-DIP-ih-tee</span>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "<span class=\"td-pron-stress\">DIP</span>") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<script") == null);
 }

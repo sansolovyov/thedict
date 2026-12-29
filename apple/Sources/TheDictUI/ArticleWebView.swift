@@ -24,26 +24,41 @@ public struct ArticleWebView: View {
     public let library: TheDictLibrary?
     public let collapsedDictIds: Set<String>
     public let scrollRequest: ArticleScrollRequest?
+    public let speakingDictId: String?
+    public let ttsAvailability: [String: String]
     public let onNavigateWord: (String) -> Void
     public let onActiveSectionChange: ((String) -> Void)?
     public let onSectionToggle: ((String, Bool) -> Void)?
+    public let onPlayAudioResource: ((String, String) -> Void)?
+    public let onSpeakRequest: ((PronunciationSpeakRequest) -> Void)?
+    public let onSpeakMenuRequest: ((PronunciationSpeakRequest) -> Void)?
 
     public init(
         html: String,
         library: TheDictLibrary? = nil,
         collapsedDictIds: Set<String> = [],
         scrollRequest: ArticleScrollRequest? = nil,
+        speakingDictId: String? = nil,
+        ttsAvailability: [String: String] = [:],
         onNavigateWord: @escaping (String) -> Void,
         onActiveSectionChange: ((String) -> Void)? = nil,
-        onSectionToggle: ((String, Bool) -> Void)? = nil
+        onSectionToggle: ((String, Bool) -> Void)? = nil,
+        onPlayAudioResource: ((String, String) -> Void)? = nil,
+        onSpeakRequest: ((PronunciationSpeakRequest) -> Void)? = nil,
+        onSpeakMenuRequest: ((PronunciationSpeakRequest) -> Void)? = nil
     ) {
         self.html = html
         self.library = library
         self.collapsedDictIds = collapsedDictIds
         self.scrollRequest = scrollRequest
+        self.speakingDictId = speakingDictId
+        self.ttsAvailability = ttsAvailability
         self.onNavigateWord = onNavigateWord
         self.onActiveSectionChange = onActiveSectionChange
         self.onSectionToggle = onSectionToggle
+        self.onPlayAudioResource = onPlayAudioResource
+        self.onSpeakRequest = onSpeakRequest
+        self.onSpeakMenuRequest = onSpeakMenuRequest
     }
 
     public var body: some View {
@@ -52,9 +67,14 @@ public struct ArticleWebView: View {
             library: library,
             collapsedDictIds: collapsedDictIds,
             scrollRequest: scrollRequest,
+            speakingDictId: speakingDictId,
+            ttsAvailability: ttsAvailability,
             onNavigateWord: onNavigateWord,
             onActiveSectionChange: onActiveSectionChange,
-            onSectionToggle: onSectionToggle
+            onSectionToggle: onSectionToggle,
+            onPlayAudioResource: onPlayAudioResource,
+            onSpeakRequest: onSpeakRequest,
+            onSpeakMenuRequest: onSpeakMenuRequest
         )
     }
 }
@@ -163,6 +183,105 @@ private enum TheDictBridge {
       if (document.querySelectorAll('.td-dict-section').length >= 2) {
         window.addEventListener('scroll', scheduleActive, { passive: true });
       }
+
+      // Pronunciation speaker button tap + long-press bridge
+      function bindPronunciationBars() {
+        var bars = document.querySelectorAll('.td-pron-bar');
+        for (var i = 0; i < bars.length; i++) {
+          (function(bar) {
+            var btn = bar.querySelector('.td-pron-speak');
+            if (!btn) return;
+            var pressTimer = null;
+            var longPressed = false;
+
+            function makePayload(type, slow) {
+              return {
+                type: type,
+                dictId: bar.dataset.dictId || '',
+                headword: bar.dataset.headword || '',
+                lang: bar.dataset.lang || '',
+                audioUrl: bar.dataset.audio || '',
+                slow: !!slow
+              };
+            }
+
+            function startPress() {
+              longPressed = false;
+              if (pressTimer) window.clearTimeout(pressTimer);
+              pressTimer = window.setTimeout(function() {
+                longPressed = true;
+                pressTimer = null;
+                post(makePayload('speakMenu', true));
+              }, 450);
+            }
+
+            function cancelPress() {
+              if (pressTimer) {
+                window.clearTimeout(pressTimer);
+                pressTimer = null;
+              }
+            }
+
+            btn.addEventListener('pointerdown', startPress);
+            btn.addEventListener('pointerup', cancelPress);
+            btn.addEventListener('pointerleave', cancelPress);
+            btn.addEventListener('pointercancel', cancelPress);
+            btn.addEventListener('contextmenu', function(e) {
+              e.preventDefault();
+              cancelPress();
+              post(makePayload('speakMenu', true));
+            });
+            btn.addEventListener('click', function(e) {
+              e.preventDefault();
+              if (longPressed) {
+                longPressed = false;
+                return;
+              }
+              post(makePayload('speak', false));
+            });
+          })(bars[i]);
+        }
+      }
+
+      window.__tdSetSpeaking = function(dictId) {
+        var bars = document.querySelectorAll('.td-pron-bar');
+        for (var i = 0; i < bars.length; i++) {
+          var btn = bars[i].querySelector('.td-pron-speak');
+          if (!btn) continue;
+          var active = dictId && bars[i].dataset.dictId === dictId;
+          btn.classList.toggle('td-pron-speaking', !!active);
+        }
+      };
+
+      window.__tdUpdateTtsAvailability = function(map) {
+        if (!map || typeof map !== 'object') return;
+        var bars = document.querySelectorAll('.td-pron-bar');
+        for (var i = 0; i < bars.length; i++) {
+          var bar = bars[i];
+          var dictId = bar.dataset.dictId || '';
+          var state = map[dictId];
+          var btn = bar.querySelector('.td-pron-speak');
+          var hasTip = !!bar.querySelector('.td-pron-tip');
+          if (state === 'disabled') {
+            if (btn) btn.style.display = 'none';
+            bar.classList.toggle('td-pron-hidden', !hasTip);
+          } else if (state === 'unavailable') {
+            if (btn) {
+              btn.style.display = '';
+              btn.classList.add('td-pron-unavailable');
+            }
+            bar.classList.remove('td-pron-hidden');
+          } else {
+            if (btn) {
+              btn.style.display = '';
+              btn.classList.remove('td-pron-unavailable');
+            }
+            bar.classList.remove('td-pron-hidden');
+          }
+        }
+      };
+
+      bindPronunciationBars();
     })();
     """
 }
@@ -173,15 +292,23 @@ private struct PlatformWebView: UIViewRepresentable {
     let library: TheDictLibrary?
     let collapsedDictIds: Set<String>
     let scrollRequest: ArticleScrollRequest?
+    let speakingDictId: String?
+    let ttsAvailability: [String: String]
     let onNavigateWord: (String) -> Void
     let onActiveSectionChange: ((String) -> Void)?
     let onSectionToggle: ((String, Bool) -> Void)?
+    let onPlayAudioResource: ((String, String) -> Void)?
+    let onSpeakRequest: ((PronunciationSpeakRequest) -> Void)?
+    let onSpeakMenuRequest: ((PronunciationSpeakRequest) -> Void)?
 
     func makeCoordinator() -> WebCoordinator {
         WebCoordinator(
             onNavigateWord: onNavigateWord,
             onActiveSectionChange: onActiveSectionChange,
-            onSectionToggle: onSectionToggle
+            onSectionToggle: onSectionToggle,
+            onPlayAudioResource: onPlayAudioResource,
+            onSpeakRequest: onSpeakRequest,
+            onSpeakMenuRequest: onSpeakMenuRequest
         )
     }
 
@@ -201,9 +328,14 @@ private struct PlatformWebView: UIViewRepresentable {
             html: html,
             collapsedDictIds: collapsedDictIds,
             scrollRequest: scrollRequest,
+            speakingDictId: speakingDictId,
+            ttsAvailability: ttsAvailability,
             onNavigateWord: onNavigateWord,
             onActiveSectionChange: onActiveSectionChange,
-            onSectionToggle: onSectionToggle
+            onSectionToggle: onSectionToggle,
+            onPlayAudioResource: onPlayAudioResource,
+            onSpeakRequest: onSpeakRequest,
+            onSpeakMenuRequest: onSpeakMenuRequest
         )
     }
 
@@ -217,15 +349,23 @@ private struct PlatformWebView: NSViewRepresentable {
     let library: TheDictLibrary?
     let collapsedDictIds: Set<String>
     let scrollRequest: ArticleScrollRequest?
+    let speakingDictId: String?
+    let ttsAvailability: [String: String]
     let onNavigateWord: (String) -> Void
     let onActiveSectionChange: ((String) -> Void)?
     let onSectionToggle: ((String, Bool) -> Void)?
+    let onPlayAudioResource: ((String, String) -> Void)?
+    let onSpeakRequest: ((PronunciationSpeakRequest) -> Void)?
+    let onSpeakMenuRequest: ((PronunciationSpeakRequest) -> Void)?
 
     func makeCoordinator() -> WebCoordinator {
         WebCoordinator(
             onNavigateWord: onNavigateWord,
             onActiveSectionChange: onActiveSectionChange,
-            onSectionToggle: onSectionToggle
+            onSectionToggle: onSectionToggle,
+            onPlayAudioResource: onPlayAudioResource,
+            onSpeakRequest: onSpeakRequest,
+            onSpeakMenuRequest: onSpeakMenuRequest
         )
     }
 
@@ -242,9 +382,14 @@ private struct PlatformWebView: NSViewRepresentable {
             html: html,
             collapsedDictIds: collapsedDictIds,
             scrollRequest: scrollRequest,
+            speakingDictId: speakingDictId,
+            ttsAvailability: ttsAvailability,
             onNavigateWord: onNavigateWord,
             onActiveSectionChange: onActiveSectionChange,
-            onSectionToggle: onSectionToggle
+            onSectionToggle: onSectionToggle,
+            onPlayAudioResource: onPlayAudioResource,
+            onSpeakRequest: onSpeakRequest,
+            onSpeakMenuRequest: onSpeakMenuRequest
         )
     }
 
@@ -295,20 +440,31 @@ private final class WebCoordinator: NSObject, WKNavigationDelegate, WKScriptMess
     var onNavigateWord: (String) -> Void
     var onActiveSectionChange: ((String) -> Void)?
     var onSectionToggle: ((String, Bool) -> Void)?
+    var onPlayAudioResource: ((String, String) -> Void)?
+    var onSpeakRequest: ((PronunciationSpeakRequest) -> Void)?
+    var onSpeakMenuRequest: ((PronunciationSpeakRequest) -> Void)?
     var lastHtml: String = ""
     var collapsedDictIds: Set<String> = []
     var lastScrollRequest: ArticleScrollRequest?
     var pendingScrollAnchorId: String?
+    var speakingDictId: String?
+    var ttsAvailability: [String: String] = [:]
     var isLoaded: Bool = false
 
     init(
         onNavigateWord: @escaping (String) -> Void,
         onActiveSectionChange: ((String) -> Void)?,
-        onSectionToggle: ((String, Bool) -> Void)?
+        onSectionToggle: ((String, Bool) -> Void)?,
+        onPlayAudioResource: ((String, String) -> Void)?,
+        onSpeakRequest: ((PronunciationSpeakRequest) -> Void)?,
+        onSpeakMenuRequest: ((PronunciationSpeakRequest) -> Void)?
     ) {
         self.onNavigateWord = onNavigateWord
         self.onActiveSectionChange = onActiveSectionChange
         self.onSectionToggle = onSectionToggle
+        self.onPlayAudioResource = onPlayAudioResource
+        self.onSpeakRequest = onSpeakRequest
+        self.onSpeakMenuRequest = onSpeakMenuRequest
     }
 
     func update(
@@ -316,20 +472,41 @@ private final class WebCoordinator: NSObject, WKNavigationDelegate, WKScriptMess
         html: String,
         collapsedDictIds: Set<String>,
         scrollRequest: ArticleScrollRequest?,
+        speakingDictId: String?,
+        ttsAvailability: [String: String],
         onNavigateWord: @escaping (String) -> Void,
         onActiveSectionChange: ((String) -> Void)?,
-        onSectionToggle: ((String, Bool) -> Void)?
+        onSectionToggle: ((String, Bool) -> Void)?,
+        onPlayAudioResource: ((String, String) -> Void)?,
+        onSpeakRequest: ((PronunciationSpeakRequest) -> Void)?,
+        onSpeakMenuRequest: ((PronunciationSpeakRequest) -> Void)?
     ) {
         self.onNavigateWord = onNavigateWord
         self.onActiveSectionChange = onActiveSectionChange
         self.onSectionToggle = onSectionToggle
+        self.onPlayAudioResource = onPlayAudioResource
+        self.onSpeakRequest = onSpeakRequest
+        self.onSpeakMenuRequest = onSpeakMenuRequest
         self.collapsedDictIds = collapsedDictIds
+
+        let speakingChanged = self.speakingDictId != speakingDictId
+        self.speakingDictId = speakingDictId
+
+        let availabilityChanged = self.ttsAvailability != ttsAvailability
+        self.ttsAvailability = ttsAvailability
 
         if lastHtml != html {
             lastHtml = html
             isLoaded = false
             pendingScrollAnchorId = nil
             webView.loadHTMLString(html, baseURL: nil)
+        } else if isLoaded {
+            if speakingChanged {
+                applySpeaking(speakingDictId, in: webView)
+            }
+            if availabilityChanged {
+                applyTtsAvailability(ttsAvailability, in: webView)
+            }
         }
 
         if scrollRequest != lastScrollRequest {
@@ -348,6 +525,12 @@ private final class WebCoordinator: NSObject, WKNavigationDelegate, WKScriptMess
         isLoaded = true
         if !collapsedDictIds.isEmpty {
             applyCollapsed(collapsedDictIds, in: webView)
+        }
+        if !ttsAvailability.isEmpty {
+            applyTtsAvailability(ttsAvailability, in: webView)
+        }
+        if let speakingDictId {
+            applySpeaking(speakingDictId, in: webView)
         }
         if let anchorId = pendingScrollAnchorId {
             pendingScrollAnchorId = nil
@@ -374,6 +557,14 @@ private final class WebCoordinator: NSObject, WKNavigationDelegate, WKScriptMess
             return .cancel
         }
 
+        // Intercept embedded dictionary audio links (e.g. `thedict-res://dict/audio/word.mp3`)
+        // so tapping a speaker link plays audio natively without navigating away from the article.
+        if PronunciationLanguage.isAudioResourceURL(url),
+           let parsed = PronunciationLanguage.parseResourceURL(url) {
+            onPlayAudioResource?(parsed.dictId, parsed.path)
+            return .cancel
+        }
+
         return .allow
     }
 
@@ -397,6 +588,25 @@ private final class WebCoordinator: NSObject, WKNavigationDelegate, WKScriptMess
                let collapsed = body["collapsed"] as? Bool {
                 onSectionToggle?(dictId, collapsed)
             }
+        case "speak", "speakMenu":
+            let dictId = body["dictId"] as? String ?? ""
+            let headword = body["headword"] as? String ?? ""
+            let lang = body["lang"] as? String ?? ""
+            let audioRaw = body["audioUrl"] as? String
+            let audioUrl = (audioRaw?.isEmpty == false) ? audioRaw : nil
+            let slow = body["slow"] as? Bool ?? false
+            let req = PronunciationSpeakRequest(
+                dictId: dictId,
+                headword: headword,
+                languageHint: lang,
+                audioUrl: audioUrl,
+                slow: slow
+            )
+            if type == "speakMenu" {
+                onSpeakMenuRequest?(req)
+            } else {
+                onSpeakRequest?(req)
+            }
         default:
             break
         }
@@ -416,6 +626,26 @@ private final class WebCoordinator: NSObject, WKNavigationDelegate, WKScriptMess
             return
         }
         webView.evaluateJavaScript("window.__tdApplyCollapsed && window.__tdApplyCollapsed(\(json));", completionHandler: nil)
+    }
+
+    private func applySpeaking(_ dictId: String?, in webView: WKWebView) {
+        let arg: String
+        if let dictId,
+           let data = try? JSONSerialization.data(withJSONObject: [dictId]),
+           let json = String(data: data, encoding: .utf8) {
+            arg = "(\(json))[0]"
+        } else {
+            arg = "null"
+        }
+        webView.evaluateJavaScript("window.__tdSetSpeaking && window.__tdSetSpeaking(\(arg));", completionHandler: nil)
+    }
+
+    private func applyTtsAvailability(_ map: [String: String], in webView: WKWebView) {
+        guard let data = try? JSONSerialization.data(withJSONObject: map),
+              let json = String(data: data, encoding: .utf8) else {
+            return
+        }
+        webView.evaluateJavaScript("window.__tdUpdateTtsAvailability && window.__tdUpdateTtsAvailability(\(json));", completionHandler: nil)
     }
 }
 

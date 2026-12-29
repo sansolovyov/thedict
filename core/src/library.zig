@@ -3,6 +3,7 @@ const Allocator = std.mem.Allocator;
 const sqlite = @import("sqlite.zig");
 const dict_db = @import("dict_db.zig");
 const morphology = @import("morphology.zig");
+const pronunciation = @import("pronunciation.zig");
 const render = @import("render.zig");
 const text = @import("text.zig");
 const fs_util = @import("fs_util.zig");
@@ -18,6 +19,7 @@ pub const DictRecord = struct {
     short_title: []u8,
     description: []u8,
     source_format: []u8,
+    index_language: []u8,
     enabled: bool,
     sort_order: i32,
     css_mode: render.CssMode,
@@ -32,6 +34,7 @@ pub const DictRecord = struct {
         allocator.free(self.short_title);
         allocator.free(self.description);
         allocator.free(self.source_format);
+        allocator.free(self.index_language);
         self.* = undefined;
     }
 };
@@ -161,6 +164,7 @@ pub const Library = struct {
             \\    short_title   TEXT NOT NULL,
             \\    description   TEXT NOT NULL DEFAULT '',
             \\    source_format TEXT NOT NULL DEFAULT '',
+            \\    index_language TEXT NOT NULL DEFAULT '',
             \\    enabled       INTEGER NOT NULL DEFAULT 1,
             \\    sort_order    INTEGER NOT NULL DEFAULT 0,
             \\    css_mode      INTEGER NOT NULL DEFAULT 0,
@@ -258,7 +262,7 @@ pub const Library = struct {
 
         var stmt = try self.db.prepare(
             \\SELECT id, path, title, short_title, description, source_format,
-            \\       enabled, sort_order, css_mode, entry_count, added_at
+            \\       index_language, enabled, sort_order, css_mode, entry_count, added_at
             \\FROM dictionaries
             \\ORDER BY sort_order ASC, added_at ASC;
         );
@@ -272,19 +276,41 @@ pub const Library = struct {
                 .short_title = try self.allocator.dupe(u8, stmt.columnText(3)),
                 .description = try self.allocator.dupe(u8, stmt.columnText(4)),
                 .source_format = try self.allocator.dupe(u8, stmt.columnText(5)),
-                .enabled = stmt.columnInt(6) != 0,
-                .sort_order = stmt.columnInt(7),
-                .css_mode = render.CssMode.fromInt(stmt.columnInt(8)),
-                .entry_count = stmt.columnInt64(9),
-                .added_at = stmt.columnInt64(10),
+                .index_language = try self.allocator.dupe(u8, stmt.columnText(6)),
+                .enabled = stmt.columnInt(7) != 0,
+                .sort_order = stmt.columnInt(8),
+                .css_mode = render.CssMode.fromInt(stmt.columnInt(9)),
+                .entry_count = stmt.columnInt64(10),
+                .added_at = stmt.columnInt64(11),
             };
             errdefer rec.deinit(self.allocator);
 
             const full_path = try self.resolveDictPath(rec.path);
             defer self.allocator.free(full_path);
 
-            const reader: ?dict_db.Reader = dict_db.Reader.open(self.allocator, full_path) catch null;
+            var reader: ?dict_db.Reader = dict_db.Reader.open(self.allocator, full_path) catch null;
             rec.has_body_fts = if (reader) |r| r.has_body_fts else false;
+            // Lazily backfill index_language from `.thedict` meta for pre-existing dictionaries
+            if (rec.index_language.len == 0) {
+                if (reader) |*r| {
+                    if (r.readMeta()) |m| {
+                        var meta = m;
+                        defer meta.deinit(self.allocator);
+                        if (meta.index_language.len > 0) {
+                            const next_lang = try self.allocator.dupe(u8, meta.index_language);
+                            self.allocator.free(rec.index_language);
+                            rec.index_language = next_lang;
+                            if (self.db.prepare("UPDATE dictionaries SET index_language = ?1 WHERE id = ?2;")) |u_stmt| {
+                                var upd = u_stmt;
+                                defer upd.deinit();
+                                upd.bindText(1, rec.index_language) catch {};
+                                upd.bindText(2, rec.id) catch {};
+                                upd.execStep() catch {};
+                            } else |_| {}
+                        }
+                    } else |_| {}
+                }
+            }
             try self.dicts.append(self.allocator, .{
                 .record = rec,
                 .reader = reader,
@@ -444,8 +470,8 @@ pub const Library = struct {
 
         var stmt = try self.db.prepare(
             \\INSERT OR REPLACE INTO dictionaries
-            \\  (id, path, title, short_title, description, source_format, enabled, sort_order, css_mode, entry_count, added_at)
-            \\VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, 0, ?8, ?9);
+            \\  (id, path, title, short_title, description, source_format, index_language, enabled, sort_order, css_mode, entry_count, added_at)
+            \\VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, 0, ?9, ?10);
         );
         defer stmt.deinit();
         try stmt.bindText(1, dict_id);
@@ -454,9 +480,10 @@ pub const Library = struct {
         try stmt.bindText(4, meta.short_title);
         try stmt.bindText(5, meta.description);
         try stmt.bindText(6, meta.source_format);
-        try stmt.bindInt(7, sort_order);
-        try stmt.bindInt64(8, meta.entry_count);
-        try stmt.bindInt64(9, now);
+        try stmt.bindText(7, meta.index_language);
+        try stmt.bindInt(8, sort_order);
+        try stmt.bindInt64(9, meta.entry_count);
+        try stmt.bindInt64(10, now);
         try stmt.execStep();
 
         try self.reloadDicts();
@@ -1624,6 +1651,7 @@ pub const Library = struct {
         dict_id: []const u8,
         dict_title: []const u8,
         dict_short_title: []const u8,
+        index_language: []const u8,
         headword: []u8,
         article_id: i64,
         snippet: []u8,
@@ -1711,6 +1739,7 @@ pub const Library = struct {
                         .dict_id = d.record.id,
                         .dict_title = d.record.title,
                         .dict_short_title = if (d.record.short_title.len > 0) d.record.short_title else d.record.title,
+                        .index_language = d.record.index_language,
                         .headword = try self.allocator.dupe(u8, h.word),
                         .article_id = h.article_id,
                         .snippet = art.snippet,
@@ -1776,6 +1805,7 @@ pub const Library = struct {
                                 .dict_id = d.record.id,
                                 .dict_title = d.record.title,
                                 .dict_short_title = if (d.record.short_title.len > 0) d.record.short_title else d.record.title,
+                                .index_language = d.record.index_language,
                                 .headword = hw_copy,
                                 .article_id = h.article_id,
                                 .snippet = art.snippet,
@@ -1861,6 +1891,7 @@ pub const Library = struct {
                 .dict_id = d.record.id,
                 .dict_title = d.record.title,
                 .dict_short_title = if (d.record.short_title.len > 0) d.record.short_title else d.record.title,
+                .index_language = d.record.index_language,
                 .headword = try self.allocator.dupe(u8, headword),
                 .article_id = article_id,
                 .snippet = art.snippet,
@@ -1896,6 +1927,7 @@ pub const Library = struct {
                 .css = l.css,
                 .css_mode = l.css_mode,
                 .lemma_for = l.lemma_for,
+                .index_language = l.index_language,
             };
         }
 
@@ -1967,7 +1999,35 @@ pub const Library = struct {
             const anchor_id = try std.fmt.allocPrint(self.allocator, "td-dict-{s}", .{first.dict_id});
             defer self.allocator.free(anchor_id);
             try text.writeJsonString(w, anchor_id);
-            try w.print(",\"entry_count\":{d}}}", .{entry_count});
+            try w.print(",\"entry_count\":{d},\"index_language\":", .{entry_count});
+            try text.writeJsonString(w, first.index_language);
+            try w.writeAll(",\"headword\":");
+            try text.writeJsonString(w, first.headword);
+            const sec_cleaned = try render.cleanBodyHtmlPublic(self.allocator, first.html, first.dict_id, first.css_mode == .unified);
+            defer self.allocator.free(sec_cleaned);
+            var pron = try pronunciation.extractFromHtml(self.allocator, sec_cleaned, first.index_language);
+            defer pron.deinit(self.allocator);
+            try w.writeAll(",\"audio_urls\":[");
+            for (pron.audio_urls, 0..) |au, aui| {
+                if (aui > 0) try w.writeByte(',');
+                try text.writeJsonString(w, au);
+            }
+            try w.writeAll("],\"pronunciations\":[");
+            for (pron.items, 0..) |pi, pii| {
+                if (pii > 0) try w.writeByte(',');
+                try w.writeAll("{\"ipa\":");
+                try text.writeJsonString(w, pi.ipa);
+                if (pi.label) |lbl| {
+                    try w.writeAll(",\"label\":");
+                    try text.writeJsonString(w, lbl);
+                }
+                if (pi.respelling) |resp| {
+                    try w.writeAll(",\"respelling\":");
+                    try text.writeJsonString(w, resp);
+                }
+                try w.writeByte('}');
+            }
+            try w.writeAll("]}");
         }
         try w.writeAll("],\"html\":");
         try text.writeJsonString(w, doc_html);
@@ -2745,6 +2805,11 @@ fn tableSchemaContains(db: *sqlite.Db, table: []const u8, needle: []const u8) !b
 }
 
 fn migrateLibrarySchema(db: *sqlite.Db) !void {
+    // 0. Dictionary language metadata
+    if (!try hasTableColumn(db, "dictionaries", "index_language")) {
+        try db.exec("ALTER TABLE dictionaries ADD COLUMN index_language TEXT NOT NULL DEFAULT '';");
+    }
+
     // 1. Smart History columns
     if (!try hasTableColumn(db, "history", "lookup_count")) {
         try db.exec("ALTER TABLE history ADD COLUMN lookup_count INTEGER NOT NULL DEFAULT 1;");
@@ -2841,6 +2906,8 @@ fn writeDictRecordJson(w: *std.Io.Writer, rec: *const DictRecord) !void {
     try text.writeJsonString(w, rec.description);
     try w.writeAll(",\"source_format\":");
     try text.writeJsonString(w, rec.source_format);
+    try w.writeAll(",\"index_language\":");
+    try text.writeJsonString(w, rec.index_language);
     try w.print(",\"enabled\":{s},\"sort_order\":{d},\"css_mode\":{d},\"entry_count\":{d},\"added_at\":{d},\"has_body_fts\":{s}}}", .{
         if (rec.enabled) "true" else "false",
         rec.sort_order,
@@ -3930,4 +3997,43 @@ test "Library sync export and deterministic merge (LWW, max lookup_count, tombst
 
     // Malformed JSON returns error.InvalidArgument
     try std.testing.expectError(error.InvalidArgument, lib_b.mergeSyncStateJson("{not-json"));
+}
+
+test "Library exposes index_language, audio_urls, and pronunciations in lookup JSON" {
+    const gpa = std.testing.allocator;
+    const base_dir = "/tmp/thedict_lib_pron_test";
+    const dict_path = base_dir ++ "/en_pron.thedict";
+    defer {
+        fs_util.removeFile(gpa, dict_path);
+        fs_util.removeFile(gpa, base_dir ++ "/library.db");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-wal");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-shm");
+    }
+
+    try fs_util.mkdirAll(gpa, base_dir);
+    {
+        var w = try dict_db.Writer.create(gpa, dict_path);
+        defer w.deinit();
+        try w.setMeta("index_language", "English");
+        try w.setMeta("contents_language", "Ukrainian");
+        const a1 = try w.addArticle(
+            "<div class=\"dsl-entry\"><span class=\"dsl-t\">[ˌsɛr.ənˈdɪp.ɪ.ti]</span> <a href=\"sound://audio/serendipity.mp3\">🔊</a> щаслива випадковість</div>",
+            "serendipity",
+        );
+        try w.addHeadword("serendipity", a1, .primary);
+        try w.finish("en-pron", "English-Ukrainian", "EN-UK", "", "dsl");
+    }
+
+    const lib = try Library.open(gpa, base_dir);
+    defer lib.close();
+
+    const attached = try lib.attachDictJson(dict_path);
+    defer gpa.free(attached);
+    try std.testing.expect(std.mem.indexOf(u8, attached, "\"index_language\":\"English\"") != null);
+
+    const lookup_json = try lib.lookupHtmlJson("serendipity", null, .light, 1.0);
+    defer gpa.free(lookup_json);
+    try std.testing.expect(std.mem.indexOf(u8, lookup_json, "\"index_language\":\"English\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lookup_json, "\"audio_urls\":[\"thedict-res://en-pron/audio/serendipity.mp3\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lookup_json, "\"respelling\":\"sehr-uhn-DIP-ih-tee\"") != null);
 }

@@ -59,6 +59,7 @@ public struct DictionaryInfo: Codable, Identifiable, Hashable, Sendable {
     public let shortTitle: String
     public let description: String
     public let sourceFormat: String
+    public let indexLanguage: String
     public var enabled: Bool
     public var sortOrder: Int32
     public var cssMode: Int32
@@ -72,6 +73,7 @@ public struct DictionaryInfo: Codable, Identifiable, Hashable, Sendable {
         shortTitle: String,
         description: String,
         sourceFormat: String,
+        indexLanguage: String = "",
         enabled: Bool,
         sortOrder: Int32,
         cssMode: Int32,
@@ -84,6 +86,7 @@ public struct DictionaryInfo: Codable, Identifiable, Hashable, Sendable {
         self.shortTitle = shortTitle
         self.description = description
         self.sourceFormat = sourceFormat
+        self.indexLanguage = indexLanguage
         self.enabled = enabled
         self.sortOrder = sortOrder
         self.cssMode = cssMode
@@ -99,6 +102,7 @@ public struct DictionaryInfo: Codable, Identifiable, Hashable, Sendable {
         shortTitle = try container.decode(String.self, forKey: .shortTitle)
         description = try container.decode(String.self, forKey: .description)
         sourceFormat = try container.decode(String.self, forKey: .sourceFormat)
+        indexLanguage = try container.decodeIfPresent(String.self, forKey: .indexLanguage) ?? ""
         enabled = try container.decode(Bool.self, forKey: .enabled)
         sortOrder = try container.decode(Int32.self, forKey: .sortOrder)
         cssMode = try container.decode(Int32.self, forKey: .cssMode)
@@ -123,6 +127,7 @@ public struct DictionaryInfo: Codable, Identifiable, Hashable, Sendable {
         case id, title, description, enabled
         case shortTitle = "short_title"
         case sourceFormat = "source_format"
+        case indexLanguage = "index_language"
         case sortOrder = "sort_order"
         case cssMode = "css_mode"
         case entryCount = "entry_count"
@@ -332,12 +337,28 @@ public struct LookupEntryMeta: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+public struct PronunciationEntry: Codable, Hashable, Sendable {
+    public let ipa: String
+    public let label: String?
+    public let respelling: String?
+
+    public init(ipa: String, label: String? = nil, respelling: String? = nil) {
+        self.ipa = ipa
+        self.label = label
+        self.respelling = respelling
+    }
+}
+
 public struct LookupSectionMeta: Codable, Identifiable, Hashable, Sendable {
     public let dictId: String
     public let dictTitle: String
     public let dictShortTitle: String
     public let anchorId: String
     public let entryCount: Int
+    public let indexLanguage: String
+    public let headword: String
+    public let audioUrls: [String]
+    public let pronunciations: [PronunciationEntry]
 
     public var id: String { dictId }
 
@@ -346,13 +367,34 @@ public struct LookupSectionMeta: Codable, Identifiable, Hashable, Sendable {
         dictTitle: String,
         dictShortTitle: String,
         anchorId: String,
-        entryCount: Int
+        entryCount: Int,
+        indexLanguage: String = "",
+        headword: String = "",
+        audioUrls: [String] = [],
+        pronunciations: [PronunciationEntry] = []
     ) {
         self.dictId = dictId
         self.dictTitle = dictTitle
         self.dictShortTitle = dictShortTitle
         self.anchorId = anchorId
         self.entryCount = entryCount
+        self.indexLanguage = indexLanguage
+        self.headword = headword
+        self.audioUrls = audioUrls
+        self.pronunciations = pronunciations
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        dictId = try container.decode(String.self, forKey: .dictId)
+        dictTitle = try container.decode(String.self, forKey: .dictTitle)
+        dictShortTitle = try container.decode(String.self, forKey: .dictShortTitle)
+        anchorId = try container.decode(String.self, forKey: .anchorId)
+        entryCount = try container.decode(Int.self, forKey: .entryCount)
+        indexLanguage = try container.decodeIfPresent(String.self, forKey: .indexLanguage) ?? ""
+        headword = try container.decodeIfPresent(String.self, forKey: .headword) ?? ""
+        audioUrls = try container.decodeIfPresent([String].self, forKey: .audioUrls) ?? []
+        pronunciations = try container.decodeIfPresent([PronunciationEntry].self, forKey: .pronunciations) ?? []
     }
 
     enum CodingKeys: String, CodingKey {
@@ -361,6 +403,10 @@ public struct LookupSectionMeta: Codable, Identifiable, Hashable, Sendable {
         case dictShortTitle = "dict_short_title"
         case anchorId = "anchor_id"
         case entryCount = "entry_count"
+        case indexLanguage = "index_language"
+        case headword
+        case audioUrls = "audio_urls"
+        case pronunciations
     }
 }
 
