@@ -10,6 +10,8 @@ public struct DictionaryRootView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @State private var showDictionariesSheet = false
+    @State private var showCatalogSheet = false
+    @State private var showCustomURLSheet = false
     @State private var showBookmarksSheet = false
     @State private var showAppearancePopover = false
     @State private var showClipboardOnboarding = false
@@ -97,6 +99,18 @@ public struct DictionaryRootView: View {
             }) {
                 DictionariesManagerView(
                     store: store,
+                    onRequestBrowseCatalog: {
+                        showDictionariesSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            showCatalogSheet = true
+                        }
+                    },
+                    onRequestDownloadURL: {
+                        showDictionariesSheet = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                            showCustomURLSheet = true
+                        }
+                    },
                     onRequestImportFile: {
                         pendingImportMode = .file
                         showDictionariesSheet = false
@@ -112,6 +126,12 @@ public struct DictionaryRootView: View {
                         }
                     }
                 )
+            }
+            .sheet(isPresented: $showCatalogSheet) {
+                DictionaryCatalogView(store: store)
+            }
+            .sheet(isPresented: $showCustomURLSheet) {
+                CustomURLDownloadSheet(store: store)
             }
             #if os(iOS)
             .sheet(isPresented: $showClipboardOnboarding) {
@@ -979,29 +999,125 @@ public struct DictionaryRootView: View {
     }
 
     private var emptyLibraryState: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "book.closed")
-                .font(.system(size: 44))
-                .foregroundStyle(.secondary)
-            Text("No Dictionaries Installed")
-                .font(.headline)
-            Text("Import an MDict (.mdx), StarDict (.ifo), Lingvo (.dsl, .dsl.dz), Slob (.slob), .thedict file, or a dictionary folder to get started.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-            HStack(spacing: 12) {
-                Button("Import File") {
-                    importMode = .file
-                    showImporter = true
+        let webster = DictionaryCatalog.webster1913
+        let websterDownload = store.activeDownload(for: webster.id)
+
+        return ScrollView {
+            VStack(spacing: 20) {
+                VStack(spacing: 8) {
+                    Image(systemName: "books.vertical")
+                        .font(.system(size: 40))
+                        .foregroundStyle(Color.accentColor)
+                    Text("Welcome to TheDict")
+                        .font(.title3.weight(.semibold))
+                    Text("Download an open dictionary to start looking up words offline, or import your own files.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 12)
                 }
-                .buttonStyle(.borderedProminent)
-                Button("Import Folder") {
-                    importMode = .folder
-                    showImporter = true
+                .padding(.top, 20)
+
+                // Prominent Starter Card for Webster's 1913 Unabridged
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(alignment: .top, spacing: 12) {
+                        Image(systemName: "book.closed.fill")
+                            .font(.system(size: 26))
+                            .foregroundStyle(Color.accentColor)
+                            .frame(width: 42, height: 42)
+                            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text("Recommended Starter")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(Color.accentColor)
+                                    .textCase(.uppercase)
+                            }
+                            Text(webster.title)
+                                .font(.headline)
+                            Text("113k entries · 17.5 MB · Public domain")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 0)
+                    }
+
+                    Text("Classic English dictionary with authentic pronunciations, literary quotations, and etymologies.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if let download = websterDownload {
+                        VStack(alignment: .leading, spacing: 8) {
+                            DownloadProgressBar(download: download) {
+                                store.cancelDownload(itemId: webster.id)
+                            }
+                            Button(role: .cancel) {
+                                store.cancelDownload(itemId: webster.id)
+                            } label: {
+                                Text("Cancel")
+                                    .font(.subheadline.weight(.medium))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    } else {
+                        Button {
+                            store.startCatalogDownload(webster)
+                        } label: {
+                            Label("Download Webster's 1913", systemImage: "arrow.down.circle.fill")
+                                .font(.subheadline.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 4)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("starter-webster-download")
+                    }
                 }
-                .buttonStyle(.bordered)
+                .padding(16)
+                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.horizontal, 20)
+
+                VStack(spacing: 10) {
+                    Button {
+                        showCatalogSheet = true
+                    } label: {
+                        Label("Browse Catalog", systemImage: "square.grid.2x2")
+                            .font(.subheadline.weight(.medium))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                    .padding(.horizontal, 20)
+                    .accessibilityIdentifier("browse-catalog-button")
+
+                    HStack(spacing: 12) {
+                        Button {
+                            importMode = .file
+                            showImporter = true
+                        } label: {
+                            Label("Import File", systemImage: "doc.badge.plus")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button {
+                            importMode = .folder
+                            showImporter = true
+                        } label: {
+                            Label("Import Folder", systemImage: "folder.badge.plus")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                    .padding(.top, 2)
+                }
             }
+            .padding(.bottom, 24)
+            .frame(maxWidth: 460)
+            .frame(maxWidth: .infinity)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -1050,6 +1166,8 @@ public struct DictionaryRootView: View {
 
 private struct DictionariesManagerView: View {
     @Bindable var store: DictionaryStore
+    let onRequestBrowseCatalog: () -> Void
+    let onRequestDownloadURL: () -> Void
     let onRequestImportFile: () -> Void
     let onRequestImportFolder: () -> Void
     let onRequestClipboardGuide: () -> Void
@@ -1071,14 +1189,31 @@ private struct DictionariesManagerView: View {
     var body: some View {
         NavigationStack {
             Group {
-                if store.dictionaries.isEmpty {
-                    ContentUnavailableView(
-                        "No Dictionaries",
-                        systemImage: "books.vertical",
-                        description: Text("Import a dictionary file or folder using the + button above.")
-                    )
+                if store.dictionaries.isEmpty && store.activeDownloads.isEmpty {
+                    ContentUnavailableView {
+                        Label("No Dictionaries", systemImage: "books.vertical")
+                    } description: {
+                        Text("Download an open dictionary from the catalog, or import a file or folder using the + button above.")
+                    } actions: {
+                        Button("Browse Catalog") {
+                            onRequestBrowseCatalog()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .accessibilityIdentifier("manager-browse-catalog-button")
+                    }
                 } else {
                     List {
+                        if !store.activeDownloads.isEmpty {
+                            Section("Downloading") {
+                                ForEach(store.activeDownloads.values.sorted { $0.title < $1.title }) { download in
+                                    ActiveDownloadRow(
+                                        title: download.title,
+                                        download: download,
+                                        onCancel: { store.cancelDownload(itemId: download.id) }
+                                    )
+                                }
+                            }
+                        }
                         if !store.groups.isEmpty {
                             Section("Groups") {
                                 ForEach(store.groups) { group in
@@ -1196,6 +1331,17 @@ private struct DictionariesManagerView: View {
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
+                        Button {
+                            onRequestBrowseCatalog()
+                        } label: {
+                            Label("Browse Catalog…", systemImage: "square.grid.2x2")
+                        }
+                        Button {
+                            onRequestDownloadURL()
+                        } label: {
+                            Label("Download from URL…", systemImage: "link.badge.plus")
+                        }
+                        Divider()
                         Button {
                             onRequestImportFile()
                         } label: {

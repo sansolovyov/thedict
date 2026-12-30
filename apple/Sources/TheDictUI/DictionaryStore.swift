@@ -19,6 +19,10 @@ public final class DictionaryStore {
     public private(set) var isBuildingFullTextIndex = false
     public private(set) var indexingProgress: FullTextIndexingProgress?
     public private(set) var syncStatus: SyncStatus = .disabled
+    public private(set) var activeDownloads: [String: ActiveDownload] = [:]
+    /// Maps catalog item IDs to the imported `DictionaryInfo.id` values.
+    private var installedCatalogDictIds: [String: [String]] = [:]
+    private var downloadTasks: [String: Task<Void, Never>] = [:]
     /// Temporary scope override applied by a deep link (e.g. `thedict://lookup?word=...&dict=...`).
     /// Does not overwrite the user's persisted `selectedScope`.
     public private(set) var temporaryScopeOverride: SearchScope?
@@ -111,6 +115,7 @@ public final class DictionaryStore {
     private static let clipboardAutoLookupModeKey = "thedict.clipboardAutoLookupMode"
     private static let hasSeenClipboardOnboardingKey = "thedict.hasSeenClipboardOnboarding"
     private static let syncProviderKey = "thedict.syncProvider"
+    private static let installedCatalogMapKey = "thedict.installedCatalogMap"
 
     public init(
         library: TheDictLibrary,
@@ -143,6 +148,9 @@ public final class DictionaryStore {
         }
         let savedScale = userDefaults.float(forKey: Self.fontScaleKey)
         self.fontScale = (savedScale >= 0.7 && savedScale <= 2.2) ? savedScale : 1.0
+        if let rawMap = userDefaults.dictionary(forKey: Self.installedCatalogMapKey) as? [String: [String]] {
+            self.installedCatalogDictIds = rawMap
+        }
     }
 
     public func updateSystemColorScheme(_ colorScheme: ColorScheme) async {
@@ -724,10 +732,218 @@ public final class DictionaryStore {
             _ = try await library.attachDictionary(url: url)
         case "lemma":
             _ = try await library.attachLemmaPack(url: url)
+        case "zip":
+            try await importZipArchive(url)
         default:
             throw TheDictError(
-                "Unsupported file format: .\(ext). Supported: .mdx, .ifo, .dsl, .dsl.dz, .slob, .thedict, .lemma, or a dictionary folder."
+                "Unsupported file format: .\(ext). Supported: .mdx, .ifo, .dsl, .dsl.dz, .slob, .thedict, .lemma, .zip, or a dictionary folder."
             )
+        }
+    }
+
+    private func importZipArchive(_ zipURL: URL) async throws {
+        let extractedDir = try await Task.detached(priority: .userInitiated) {
+            try ZipExtractor.extractToTemporaryDirectory(archiveURL: zipURL)
+        }.value
+        defer { try? FileManager.default.removeItem(at: extractedDir) }
+        try await importDirectoryContents(extractedDir)
+    }
+
+    // MARK: - Catalog Downloads & Custom URL Import
+
+    public func activeDownload(for itemId: String) -> ActiveDownload? {
+        activeDownloads[itemId]
+    }
+
+    public func isCatalogItemInstalled(_ item: CatalogDictionary) -> Bool {
+        let currentIds = Set(dictionaries.map(\.id))
+        if let mappedIds = installedCatalogDictIds[item.id],
+           mappedIds.contains(where: { currentIds.contains($0) }) {
+            return true
+        }
+        // Smart fallback matching against loaded dictionaries
+        if item.id == DictionaryCatalog.webster1913.id {
+            return dictionaries.contains { dict in
+                let hay = "\(dict.id) \(dict.title)".lowercased()
+                return hay.contains("webster") && hay.contains("1913")
+            }
+        }
+        if item.source == .freeDict, item.id.hasPrefix("freedict-") {
+            let pairCode = String(item.id.dropFirst("freedict-".count)).lowercased()
+            let titleLower = item.title.lowercased()
+            let hyphenTitle = item.title.replacingOccurrences(of: " → ", with: " - ").lowercased()
+            return dictionaries.contains { dict in
+                let hay = "\(dict.id) \(dict.title)".lowercased()
+                return hay.contains(pairCode) || hay.contains(titleLower) || hay.contains(hyphenTitle)
+            }
+        }
+        return false
+    }
+
+    public func startCatalogDownload(_ item: CatalogDictionary) {
+        guard activeDownloads[item.id] == nil else { return }
+
+        let itemId = item.id
+        let title = item.title
+        let url = item.downloadURL
+        let expectedSize = item.sizeBytes
+
+        activeDownloads[itemId] = ActiveDownload(
+            id: itemId,
+            title: title,
+            phase: .downloading(receivedBytes: 0, totalBytes: expectedSize ?? 0)
+        )
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.runDownloadAndImport(
+                itemId: itemId,
+                title: title,
+                url: url,
+                expectedSizeBytes: expectedSize,
+                trackAsCatalogId: itemId
+            )
+        }
+        downloadTasks[itemId] = task
+    }
+
+    public func startCustomURLDownload(urlString: String) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            errorMessage = "Please enter a valid http:// or https:// dictionary URL."
+            return
+        }
+
+        let itemId = "custom:\(url.absoluteString)"
+        guard activeDownloads[itemId] == nil else { return }
+
+        let title = url.lastPathComponent.isEmpty ? (url.host ?? "Dictionary") : url.lastPathComponent
+        activeDownloads[itemId] = ActiveDownload(
+            id: itemId,
+            title: title,
+            phase: .downloading(receivedBytes: 0, totalBytes: 0)
+        )
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            await self.runDownloadAndImport(
+                itemId: itemId,
+                title: title,
+                url: url,
+                expectedSizeBytes: nil,
+                trackAsCatalogId: nil
+            )
+        }
+        downloadTasks[itemId] = task
+    }
+
+    public func cancelDownload(itemId: String) {
+        downloadTasks[itemId]?.cancel()
+        downloadTasks[itemId] = nil
+        activeDownloads[itemId] = nil
+    }
+
+    private func runDownloadAndImport(
+        itemId: String,
+        title: String,
+        url: URL,
+        expectedSizeBytes: Int64?,
+        trackAsCatalogId: String?
+    ) async {
+        defer {
+            activeDownloads[itemId] = nil
+            downloadTasks[itemId] = nil
+        }
+
+        var downloadedFileURL: URL?
+        var extractedTempDir: URL?
+        defer {
+            if let extractedTempDir {
+                try? FileManager.default.removeItem(at: extractedTempDir)
+            }
+            if let downloadedFileURL {
+                try? FileManager.default.removeItem(at: downloadedFileURL.deletingLastPathComponent())
+            }
+        }
+
+        do {
+            let fileURL = try await CatalogDownloader.download(
+                from: url,
+                expectedSizeBytes: expectedSizeBytes
+            ) { [weak self] received, total in
+                Task { @MainActor [weak self] in
+                    guard let self, var current = self.activeDownloads[itemId] else { return }
+                    current.phase = .downloading(receivedBytes: received, totalBytes: total)
+                    self.activeDownloads[itemId] = current
+                }
+            }
+            downloadedFileURL = fileURL
+            try Task.checkCancellation()
+
+            let beforeIds = Set(dictionaries.map(\.id))
+
+            if fileURL.pathExtension.lowercased() == "zip" {
+                if var current = activeDownloads[itemId] {
+                    current.phase = .extracting
+                    activeDownloads[itemId] = current
+                }
+                let extracted = try await Task.detached(priority: .userInitiated) {
+                    try ZipExtractor.extractToTemporaryDirectory(archiveURL: fileURL)
+                }.value
+                extractedTempDir = extracted
+                try Task.checkCancellation()
+
+                if var current = activeDownloads[itemId] {
+                    current.phase = .importing
+                    activeDownloads[itemId] = current
+                }
+                try await importDirectoryContents(extracted)
+            } else {
+                if var current = activeDownloads[itemId] {
+                    current.phase = .importing
+                    activeDownloads[itemId] = current
+                }
+                try await importSingleFile(fileURL)
+            }
+
+            let updated = try await library.listDictionaries()
+            dictionaries = updated
+
+            if let catalogId = trackAsCatalogId {
+                let newIds = updated.map(\.id).filter { !beforeIds.contains($0) }
+                if !newIds.isEmpty {
+                    installedCatalogDictIds[catalogId] = newIds
+                    persistInstalledCatalogMap()
+                }
+            }
+        } catch is CancellationError {
+            // User cancelled — no error alert needed
+        } catch {
+            errorMessage = "Failed to install \(title): \(error.localizedDescription)"
+        }
+    }
+
+    private func persistInstalledCatalogMap() {
+        userDefaults.set(installedCatalogDictIds, forKey: Self.installedCatalogMapKey)
+    }
+
+    private func pruneInstalledCatalogMap(removedDictId: String) {
+        var changed = false
+        for (catalogId, ids) in installedCatalogDictIds {
+            let filtered = ids.filter { $0 != removedDictId }
+            if filtered.count != ids.count {
+                changed = true
+                if filtered.isEmpty {
+                    installedCatalogDictIds.removeValue(forKey: catalogId)
+                } else {
+                    installedCatalogDictIds[catalogId] = filtered
+                }
+            }
+        }
+        if changed {
+            persistInstalledCatalogMap()
         }
     }
 
@@ -825,6 +1041,7 @@ public final class DictionaryStore {
             try await library.removeDictionary(dictId: dict.id, deleteFile: true)
             dictionaries = try await library.listDictionaries()
             groups = try await library.listGroups()
+            pruneInstalledCatalogMap(removedDictId: dict.id)
             if selectedScope == .dictionary(dict.id) {
                 await selectScope(.all)
             }
