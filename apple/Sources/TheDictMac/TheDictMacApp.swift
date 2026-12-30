@@ -38,7 +38,7 @@ struct TheDictMacApp: App {
             TheDictSampleAppView(router: .shared)
                 .frame(minWidth: 720, minHeight: 480)
                 #if os(macOS)
-                .handlesExternalEvents(matching: Set(arrayLiteral: "*"))
+                .handlesExternalEvents(preferring: Set(arrayLiteral: "*"), allowing: Set(arrayLiteral: "*"))
                 .onOpenURL { url in
                     if DeepLinkRouter.shared.handle(url) {
                         NSApp.activate(ignoringOtherApps: true)
