@@ -5,10 +5,15 @@ set -euo pipefail
 #
 # Covers:
 #   1. Search & multi-dictionary snippets + filter menu & dismissible active-filter chip
-#   2. Article view + entry:// cross-reference navigation + Back stack
-#   3. Bookmarks & Recent history
-#   4. Appearance (Sepia + A+) persistence across relaunch + Auto dark mode
-#   5. Dictionary management (toggle off -> filter menu hides) + zero crashes in logs
+#   2. Article view + Quick Jump / ToC + Pronunciation bar + entry:// navigation + Back stack
+#   3. Bookmarks (collection & note editor) & Smart History
+#   4. Appearance (Sepia + A+) persistence across relaunch + Smart History Frequent/×2 + Auto dark mode
+#   5. Wildcards (*, ?) & Morphology / Lemmatization (← badge)
+#   6. Full-Text Search (FTS5 lazy indexing & snippet results)
+#   7. System integration (thedict:// deep link, temporary dict scope, Paste UX)
+#   8. Dictionary Groups (create group, filter menu & scoped results)
+#   9. Scan Tab (Photo OCR simulator fallback & tab switching)
+#  10. Dictionary management, Paste Onboarding sheet & zero crashes in logs
 
 export PATH="$HOME/.local/share/swiftly/bin:$HOME/.local/bin:$PATH"
 export APPIMAGE_EXTRACT_AND_RUN=1
@@ -174,6 +179,21 @@ tap_by_substr() {
     sim wait still 4 >/dev/null || true
 }
 
+long_press_by_substr() {
+    local snapshot_text="$1"
+    local substr="$2"
+    local desc="${3:-$substr}"
+    local ref
+    if ! ref="$(find_ref_by_substr "$snapshot_text" "$substr")"; then
+        echo "--- SNAPSHOT (cannot find '$substr') ---" >&2
+        echo "$snapshot_text" >&2
+        fail "Could not find element for $desc ('$substr')"
+    fi
+    echo "    long-press $desc ($ref)"
+    sim long-press "$ref" >/dev/null
+    sim wait still 4 >/dev/null || true
+}
+
 # ------------------------------------------------------------------------------
 # 0. Build dependencies (unless --skip-build)
 # ------------------------------------------------------------------------------
@@ -264,8 +284,9 @@ write_stardict(
     "Alpha Lexicon",
     "Synthetic English test lexicon with cross-references",
     [
-        ("apple", '<div class="alpha-def">A crisp orchard fruit. See also <a href="entry://orchard">orchard</a>.</div>'),
+        ("apple", '<div class="alpha-def"><span class="ipa">/ˈæp.əl/</span> A crisp orchard fruit. See also <a href="entry://orchard">orchard</a>.</div>'),
         ("apricot", '<div class="alpha-def">A golden stone fruit related to the peach.</div>'),
+        ("go", '<div class="alpha-def">To move or travel from one place to another.</div>'),
         ("orchard", '<div class="alpha-def">A grove of fruit trees, especially apple trees.</div>'),
     ],
     ".alpha-def { border-left: 3px solid #2b6cb0; padding-left: 8px; }\n",
@@ -276,7 +297,7 @@ write_stardict(
     "Beta Reference",
     "Synthetic botanical reference dictionary",
     [
-        ("apple", '<div class="beta-def">Botanical pome of Malus domestica from Beta Reference.</div>'),
+        ("apple", '<div class="beta-def"><span class="ipa">/ˈæp.əl/</span> Botanical pome of Malus domestica from Beta Reference.</div>'),
         ("banana", '<div class="beta-def">A curved tropical berry from Beta Reference.</div>'),
     ],
     ".beta-def { font-style: italic; color: #2f855a; }\n",
@@ -333,9 +354,9 @@ assert_contains "$SNAP" "Malus domestica" "Beta result still shown under All"
 assert_not_contains "$SNAP" "clear-dictionary-filter" "Active filter chip dismissed after clearing"
 
 # ------------------------------------------------------------------------------
-# Flow 2: Article view + entry:// navigation + Back stack
+# Flow 2: Article view + Quick Jump / ToC + Pronunciation bar + entry:// + Back
 # ------------------------------------------------------------------------------
-log "Flow 2: Article view + entry:// navigation + Back stack"
+log "Flow 2: Article view + Quick Jump / ToC + Pronunciation bar + entry:// + Back"
 tap_by_substr "$SNAP" "crisp orchard fruit" "apple search hit"
 SNAP="$(wait_for_text "See also" 15 "article WebView rendered")"
 assert_contains "$SNAP" "crisp orchard fruit" "Alpha article text rendered"
@@ -343,7 +364,22 @@ assert_contains "$SNAP" "orchard" "entry:// cross-reference link rendered"
 assert_contains "$SNAP" "back-button" "Back button visible"
 assert_contains "$SNAP" "bookmark-toggle-button" "Bookmark toggle button visible"
 assert_contains "$SNAP" "appearance-button" "Appearance button visible"
+
+# Verify Quick Jump / ToC strip shows both Alpha and Beta pills
+assert_contains "$SNAP" "quick-jump-$ALPHA_ID" "Quick Jump Alpha pill visible"
+assert_contains "$SNAP" "quick-jump-$BETA_ID" "Quick Jump Beta pill visible"
+
+# Verify Pronunciation bar (.td-pron-bar) renders cleanly
+assert_contains "$SNAP" "Pronounce apple" "Pronunciation speak button rendered"
+assert_contains "$SNAP" "/ˈæp.əl/" "Pronunciation IPA rendered in pron bar"
+
 shot "02-article-view.png"
+
+# Tap Beta pill in Quick Jump bar and verify Beta section is accessible, then return to Alpha
+tap_by_substr "$SNAP" "quick-jump-$BETA_ID" "Quick Jump Beta pill"
+SNAP="$(wait_for_text "Malus domestica" 10 "Beta Reference section visible via Quick Jump")"
+tap_by_substr "$SNAP" "quick-jump-$ALPHA_ID" "Quick Jump Alpha pill"
+SNAP="$(wait_for_text "See also" 10 "Alpha Lexicon section visible via Quick Jump")"
 
 # Tap the entry://orchard link inside the rendered WebView
 tap_by_substr "$SNAP" 'link "orchard"' "entry://orchard link"
@@ -356,9 +392,9 @@ SNAP="$(wait_for_text "See also" 15 "Back returned to apple article")"
 assert_contains "$SNAP" "crisp orchard fruit" "Returned to original apple article"
 
 # ------------------------------------------------------------------------------
-# Flow 3: Bookmarks & History
+# Flow 3: Bookmarks (Collection & Note UI) & Smart History
 # ------------------------------------------------------------------------------
-log "Flow 3: Bookmarks & History"
+log "Flow 3: Bookmarks (Collection & Note UI) & Smart History"
 assert_contains "$SNAP" "Add Bookmark" "Bookmark button initially says Add Bookmark"
 tap_by_substr "$SNAP" "bookmark-toggle-button" "Add Bookmark button"
 SNAP="$(wait_for_text "Remove Bookmark" 10 "Bookmark label changed to Remove Bookmark")"
@@ -366,13 +402,28 @@ SNAP="$(wait_for_text "Remove Bookmark" 10 "Bookmark label changed to Remove Boo
 # Clear search & close article -> returns to Recent history home screen
 tap_by_substr "$SNAP" "clear-search-button" "Clear Search button"
 SNAP="$(wait_for_text "bookmarks-button" 10 "returned to home header")"
-assert_contains "$SNAP" "Recent" "Recent history section visible"
+assert_contains "$SNAP" '"Recent"' "Recent history mode visible"
+assert_contains "$SNAP" '"Frequent"' "Frequent history mode visible"
 assert_contains "$SNAP" "apple" "apple appears in Recent history"
 
-# Open Bookmarks sheet & verify 'apple' is listed, then reopen from Bookmarks
+# Open Bookmarks sheet & verify 'apple' is listed, edit collection & note, then reopen from Bookmarks
 tap_by_substr "$SNAP" "bookmarks-button" "Bookmarks button"
 SNAP="$(wait_for_text "Bookmarks" 10 "Bookmarks sheet opened")"
 assert_contains "$SNAP" "apple" "Bookmarked word 'apple' listed in Bookmarks sheet"
+
+long_press_by_substr "$SNAP" "crisp orchard fruit" "apple bookmark row (context menu)"
+SNAP="$(wait_for_text "Edit Note & Collection" 10 "Bookmark context menu opened")"
+tap_by_substr "$SNAP" "Edit Note & Collection" "Edit Note & Collection menu item"
+SNAP="$(wait_for_text "bookmark-collection-field" 10 "Bookmark editor sheet opened")"
+tap_by_substr "$SNAP" "bookmark-collection-field" "Collection field"
+sim type "Fruits" >/dev/null
+SNAP="$(snap)"
+tap_by_substr "$SNAP" "bookmark-note-field" "Note editor"
+sim type "Sweet orchard snack" >/dev/null
+SNAP="$(snap)"
+tap_by_substr "$SNAP" '"Save"' "Save bookmark edits"
+SNAP="$(wait_for_text "Sweet orchard snack" 10 "Saved bookmark note rendered")"
+assert_contains "$SNAP" "Fruits (1)" "Collection filter chip 'Fruits (1)' rendered"
 shot "04-bookmarks.png"
 
 tap_by_substr "$SNAP" "crisp orchard fruit" "apple bookmark row"
@@ -380,9 +431,9 @@ SNAP="$(wait_for_text "Remove Bookmark" 15 "reopened apple article from Bookmark
 assert_contains "$SNAP" "See also" "apple article rendered after opening from Bookmarks"
 
 # ------------------------------------------------------------------------------
-# Flow 4: Appearance & persistence + Auto dark mode
+# Flow 4: Appearance & persistence + Smart History ×2/Frequent + Auto dark mode
 # ------------------------------------------------------------------------------
-log "Flow 4: Appearance & persistence across relaunch + Auto dark mode"
+log "Flow 4: Appearance & persistence across relaunch + Smart History ×2/Frequent + Auto dark mode"
 tap_by_substr "$SNAP" "appearance-button" "Appearance button"
 SNAP="$(wait_for_text "Sepia" 10 "Appearance popover opened")"
 tap_by_substr "$SNAP" '"Sepia"' "Sepia theme button"
@@ -392,11 +443,19 @@ SNAP="$(wait_for_text "110%" 10 "Text size increased to 110%")"
 shot "05-appearance-sepia.png"
 
 # Terminate & relaunch to verify persistence
-log "Terminating & relaunching app to verify Appearance persistence..."
+log "Terminating & relaunching app to verify Appearance persistence & Smart History..."
 sim terminate "$BUNDLE_ID" >/dev/null
 sim launch "$BUNDLE_ID" >/dev/null
 SNAP="$(wait_for_text "Recent" 20 "app relaunched to Recent history")"
-tap_by_substr "$SNAP" '"apple"' "apple in Recent history"
+assert_contains "$SNAP" "apple, ×2" "Smart History shows lookup count badge 'apple, ×2'"
+
+# Toggle Frequent mode and verify 'apple, ×2' is shown, then toggle back to Recent
+tap_by_substr "$SNAP" '"Frequent"' "Frequent history sort segment"
+SNAP="$(wait_for_text "apple, ×2" 10 "Frequent history lists 'apple, ×2'")"
+tap_by_substr "$SNAP" '"Recent"' "Recent history sort segment"
+SNAP="$(wait_for_text "apple, ×2" 10 "Recent history lists 'apple, ×2'")"
+
+tap_by_substr "$SNAP" '"apple, ×2"' "apple in Recent history"
 SNAP="$(wait_for_text "appearance-button" 15 "reopened apple after relaunch")"
 tap_by_substr "$SNAP" "appearance-button" "Appearance button after relaunch"
 SNAP="$(wait_for_text "110%" 10 "110% text size persisted across relaunch")"
@@ -423,55 +482,166 @@ sim ui appearance light >/dev/null
 sleep 0.5
 
 # ------------------------------------------------------------------------------
-# Flow 5: System integration (thedict:// URL scheme, temporary dict scope, Paste UX)
+# Flow 5: Wildcards (*, ?) & Morphology / Lemmatization (← badge)
 # ------------------------------------------------------------------------------
-log "Flow 5: System integration (thedict:// deep link, temp dict scope, Paste UX)"
+log "Flow 5: Wildcards (*, ?) & Morphology / Lemmatization"
 SNAP="$(snap)"
 tap_by_substr "$SNAP" "back-button" "Back to home screen"
 SNAP="$(wait_for_text "dictionaries-button" 10 "home header visible")"
+
+# Wildcard * match: *rchard -> orchard
+tap_by_substr "$SNAP" "search-field" "search field"
+sim type "*rchard" >/dev/null
+SNAP="$(wait_for_text "grove of fruit trees" 10 "wildcard *rchard matched orchard")"
+assert_contains "$SNAP" "orchard" "orchard listed for *rchard"
+
+# Wildcard ? match: a??le -> apple
+tap_by_substr "$SNAP" "clear-search-button" "Clear Search button"
+SNAP="$(wait_for_text "search-field" 10 "search field cleared")"
+sim type "a??le" >/dev/null
+SNAP="$(wait_for_text "crisp orchard fruit" 10 "wildcard a??le matched apple")"
+assert_contains "$SNAP" "apple" "apple listed for a??le"
+
+# Morphology / Lemmatization: went -> go (← went)
+tap_by_substr "$SNAP" "clear-search-button" "Clear Search button"
+SNAP="$(wait_for_text "search-field" 10 "search field cleared")"
+sim type "went" >/dev/null
+SNAP="$(wait_for_text "← went" 10 "morphology lemmatization badge '← went' shown")"
+assert_contains "$SNAP" "move or travel" "go lemma definition snippet shown for 'went'"
+shot "07-wildcards-morphology.png"
+
+# ------------------------------------------------------------------------------
+# Flow 6: Full-Text Search (FTS5 lazy indexing & snippet results)
+# ------------------------------------------------------------------------------
+log "Flow 6: Full-Text Search (FTS5 lazy indexing & snippet results)"
+tap_by_substr "$SNAP" "clear-search-button" "Clear Search button"
+SNAP="$(wait_for_text "search-field" 10 "search field cleared")"
+sim type "domestica" >/dev/null
+SNAP="$(wait_for_text '"Full Text"' 10 "Full Text search mode segment visible")"
+assert_contains "$SNAP" '"Headwords"' "Headwords segment visible"
+tap_by_substr "$SNAP" '"Full Text"' "Full Text search mode segment"
+SNAP="$(wait_for_text "Botanical pome" 15 "FTS5 body search returned snippet for 'domestica'")"
+assert_contains "$SNAP" "apple" "apple headword matched via body FTS5"
+assert_contains "$SNAP" "domestica" "highlighted term 'domestica' shown in snippet"
+shot "08-fulltext-fts5.png"
+
+# Switch back to Headwords mode and clear search to return home
+tap_by_substr "$SNAP" '"Headwords"' "Headwords search mode segment"
+SNAP="$(snap)"
+tap_by_substr "$SNAP" "clear-search-button" "Clear Search button"
+SNAP="$(wait_for_text "dictionaries-button" 10 "returned to home header")"
+
+# ------------------------------------------------------------------------------
+# Flow 7: System integration (thedict:// URL scheme, temporary dict scope, Paste UX)
+# ------------------------------------------------------------------------------
+log "Flow 7: System integration (thedict:// deep link, temp dict scope, Paste UX)"
 assert_contains "$SNAP" "paste-lookup-button" "Zero-prompt UIPasteControl button visible in empty search bar"
 
-# 5a. Deep link lookup: thedict://lookup?word=orchard
+# 7a. Deep link lookup: thedict://lookup?word=orchard
 sim openurl "thedict://lookup?word=orchard" >/dev/null
 SNAP="$(wait_for_text "grove of fruit trees" 15 "thedict://lookup?word=orchard opened orchard article")"
-shot "07-deeplink-orchard.png"
+shot "09-deeplink-orchard.png"
 
-# 5b. Deep link with temporary &dict=Beta%20Reference override
+# 7b. Deep link with temporary &dict=Beta%20Reference override
 sim openurl "thedict://lookup?word=apple&dict=Beta%20Reference" >/dev/null
 SNAP="$(wait_for_text "Malus domestica" 15 "thedict://lookup?word=apple&dict=Beta Reference opened Beta article")"
 assert_contains "$SNAP" "clear-dictionary-filter" "Temporary dict scope chip visible"
 assert_not_contains "$SNAP" "crisp orchard fruit" "Alpha Lexicon excluded under temporary Beta scope"
-shot "08-deeplink-temp-scope.png"
+shot "10-deeplink-temp-scope.png"
 
 # Clearing temporary scope restores All dictionaries
 tap_by_substr "$SNAP" "clear-dictionary-filter" "Clear temporary dict scope chip"
 SNAP="$(wait_for_text "crisp orchard fruit" 15 "Clearing temporary scope restored Alpha Lexicon")"
 assert_contains "$SNAP" "Malus domestica" "Beta Reference still shown under All"
 
-# Return to home screen & open Dictionaries -> Paste onboarding guide
+# Return to home screen
 tap_by_substr "$SNAP" "back-button" "Back to previous article"
 sleep 0.5
 SNAP="$(snap)"
 tap_by_substr "$SNAP" "clear-search-button" "Clear Search to return home"
-SNAP="$(wait_for_text "dictionaries-button" 10 "home header visible before Dictionaries sheet")"
+SNAP="$(wait_for_text "dictionaries-button" 10 "home header visible before Dictionary Groups")"
 
 # ------------------------------------------------------------------------------
-# Flow 6: Dictionary management, Paste Onboarding sheet & zero crashes
+# Flow 8: Dictionary Groups (create group, filter menu & scoped results)
 # ------------------------------------------------------------------------------
-log "Flow 6: Dictionary management, Paste Onboarding sheet & crash check"
+log "Flow 8: Dictionary Groups (create group, filter menu & scoped results)"
+tap_by_substr "$SNAP" "dictionaries-button" "Dictionaries button"
+SNAP="$(wait_for_text "Alpha Lexicon" 10 "Dictionaries sheet opened")"
+tap_by_substr "$SNAP" '"Add"' "Add (+) menu in Dictionaries"
+SNAP="$(wait_for_text "New Group…" 10 "Add menu opened with New Group…")"
+tap_by_substr "$SNAP" "New Group…" "New Group… menu item"
+SNAP="$(wait_for_text "group-name-field" 10 "New Group editor sheet opened")"
+tap_by_substr "$SNAP" "group-name-field" "Group name field"
+sim type "Botanical" >/dev/null
+SNAP="$(snap)"
+tap_by_substr "$SNAP" "Beta Reference" "Select Beta Reference for Botanical group"
+SNAP="$(snap)"
+tap_by_substr "$SNAP" '"Save"' "Save Botanical group"
+SNAP="$(wait_for_text "Botanical" 10 "Botanical group listed in Dictionaries sheet")"
+assert_contains "$SNAP" "1 dictionary" "Botanical group shows 1 dictionary"
+tap_by_substr "$SNAP" '"Done"' "Close Dictionaries sheet"
+SNAP="$(wait_for_text "dictionary-filter-menu" 10 "returned to home screen")"
+
+# Select Botanical group from filter menu and verify scoped results
+tap_by_substr "$SNAP" "dictionary-filter-menu" "Filter Dictionary menu"
+SNAP="$(wait_for_text "Botanical" 10 "Botanical group appears in filter menu")"
+tap_by_substr "$SNAP" "Botanical" "Botanical group filter item"
+SNAP="$(wait_for_text "clear-dictionary-filter" 10 "Botanical active filter chip shown")"
+assert_contains "$SNAP" "Botanical" "Active filter chip displays Botanical"
+
+tap_by_substr "$SNAP" "search-field" "search field"
+sim type "apple" >/dev/null
+SNAP="$(wait_for_text "Malus domestica" 10 "Botanical group search returned Beta Reference")"
+assert_not_contains "$SNAP" "crisp orchard fruit" "Alpha Lexicon excluded under Botanical group"
+shot "11-dictionary-group-filter.png"
+
+# Clear group filter & search to return home
+tap_by_substr "$SNAP" "clear-dictionary-filter" "Clear Botanical group filter"
+SNAP="$(wait_for_text "crisp orchard fruit" 10 "Clearing group filter restored Alpha Lexicon")"
+tap_by_substr "$SNAP" "clear-search-button" "Clear Search button"
+SNAP="$(wait_for_text "dictionaries-button" 10 "returned to home header")"
+
+# ------------------------------------------------------------------------------
+# Flow 9: Scan Tab (Photo OCR fallback on simulator)
+# ------------------------------------------------------------------------------
+log "Flow 9: Scan Tab (Photo OCR fallback on simulator)"
+if grep -Fq 'id=Return' <<<"$SNAP"; then
+    tap_by_substr "$SNAP" 'id=Return' "Return key to dismiss keyboard"
+    SNAP="$(snap)"
+fi
+tap_by_substr "$SNAP" "camera.viewfinder" "Scan tab"
+SNAP="$(wait_for_text "Scan Text from Photo" 10 "Photo OCR fallback view rendered")"
+assert_contains "$SNAP" "fallback-choose-photo-button" "Choose Photo or Screenshot button visible"
+assert_contains "$SNAP" "fallback-import-file-button" "Files import button visible"
+assert_contains "$SNAP" "fallback-paste-image-button" "Paste image button visible"
+shot "12-scan-tab-fallback.png"
+
+# Switch back to Dictionary tab
+tap_by_substr "$SNAP" '"Dictionary"' "Dictionary tab"
+SNAP="$(wait_for_text "search-field" 10 "switched back to Dictionary tab")"
+
+# ------------------------------------------------------------------------------
+# Flow 10: Dictionary management, Paste Onboarding sheet & zero crashes
+# ------------------------------------------------------------------------------
+log "Flow 10: Dictionary management, Paste Onboarding sheet & crash check"
 tap_by_substr "$SNAP" "dictionaries-button" "Dictionaries button"
 SNAP="$(wait_for_text "Alpha Lexicon" 10 "Dictionaries sheet opened")"
 assert_contains "$SNAP" "Beta Reference" "Beta Reference listed in Dictionaries sheet"
 assert_contains "$SNAP" "Dict + Theme" "Concise Styling picker label shown"
-assert_contains "$SNAP" "paste-onboarding-button" "Remove iOS Paste Popup button listed"
-shot "09-dictionaries-sheet.png"
+assert_contains "$SNAP" "Full-text" "Full-text index badge shown in Dictionaries sheet"
+shot "13-dictionaries-sheet.png"
+
+# Scroll down to Clipboard & Quick Lookup section -> Paste Onboarding sheet
+sim swipe "200,700" "200,250" >/dev/null
+sim wait still 3 >/dev/null || true
+SNAP="$(wait_for_text "paste-onboarding-button" 10 "Remove iOS Paste Popup button visible after scroll")"
 
 # Open Paste Onboarding sheet and verify Settings button & instructions
 tap_by_substr "$SNAP" "paste-onboarding-button" "Remove iOS Paste Popup button"
 SNAP="$(wait_for_text "open-ios-settings-button" 10 "Clipboard onboarding sheet opened")"
 assert_contains "$SNAP" "Paste from Other Apps" "Paste from Other Apps instruction shown"
 assert_contains "$SNAP" "open-ios-settings-button" "Open iOS Settings button visible"
-shot "10-paste-onboarding.png"
+shot "14-paste-onboarding.png"
 tap_by_substr "$SNAP" '"Done"' "Close onboarding sheet"
 SNAP="$(wait_for_text "dictionaries-button" 10 "returned to main view after onboarding")"
 
@@ -483,8 +653,15 @@ sleep 0.5
 SNAP="$(snap)"
 tap_by_substr "$SNAP" '"Done"' "Done button"
 SNAP="$(wait_for_text "dictionaries-button" 10 "returned to main view after closing Dictionaries")"
-assert_not_contains "$SNAP" "dictionary-filter-menu" "Filter menu hidden when fewer than 2 dictionaries enabled"
-shot "11-after-toggle-dict.png"
+# Because group 'Botanical' exists, filter menu remains visible, but Beta Reference should be hidden from Dictionaries list
+tap_by_substr "$SNAP" "dictionary-filter-menu" "Filter Dictionary menu after toggling Beta off"
+SNAP="$(wait_for_text "All Dictionaries" 10 "Filter menu opened after toggling Beta off")"
+assert_contains "$SNAP" "Botanical" "Botanical group still listed in filter menu"
+assert_contains "$SNAP" "Alpha Lexicon" "Alpha Lexicon still listed in filter menu"
+assert_not_contains "$SNAP" "Beta Reference" "Disabled Beta Reference hidden from filter menu"
+sim tap "200,700" >/dev/null
+sim wait still 3 >/dev/null || true
+shot "15-after-toggle-dict.png"
 
 # Check logs for crashes
 log "Checking x86sim logs for crashes..."
@@ -496,4 +673,4 @@ if grep -Eqi "EXC_BAD_ACCESS|EXC_CRASH|Fatal error|Termination Reason:|Crash Rep
 fi
 echo "    [OK] Zero crashes in x86sim logs for $BUNDLE_ID"
 
-log "ALL 6 iOS UI TEST FLOWS PASSED! Screenshots saved in: $OUT_DIR"
+log "ALL 10 iOS UI TEST FLOWS PASSED! Screenshots saved in: $OUT_DIR"
