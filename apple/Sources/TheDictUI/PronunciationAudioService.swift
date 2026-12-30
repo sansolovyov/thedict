@@ -418,9 +418,10 @@ public final class PronunciationAudioService: NSObject {
 #if canImport(AVFoundation)
 extension PronunciationAudioService: AVAudioPlayerDelegate {
     nonisolated public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let playerID = ObjectIdentifier(player)
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if self.audioPlayer === player {
+            if self.audioPlayer.map(ObjectIdentifier.init) == playerID {
                 self.audioPlayer = nil
                 self.speakingDictId = nil
                 self.deactivateAudioSession()
@@ -429,12 +430,14 @@ extension PronunciationAudioService: AVAudioPlayerDelegate {
     }
 
     nonisolated public func audioPlayerDecodeErrorDidOccur(_ player: AVAudioPlayer, error: (any Error)?) {
+        let playerID = ObjectIdentifier(player)
+        let message = error?.localizedDescription ?? "Audio playback failed."
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if self.audioPlayer === player {
+            if self.audioPlayer.map(ObjectIdentifier.init) == playerID {
                 self.audioPlayer = nil
                 self.speakingDictId = nil
-                self.statusBanner = error?.localizedDescription ?? "Audio playback failed."
+                self.statusBanner = message
                 self.deactivateAudioSession()
             }
         }
