@@ -1001,6 +1001,11 @@ public struct DictionaryRootView: View {
     private var emptyLibraryState: some View {
         let webster = DictionaryCatalog.webster1913
         let websterDownload = store.activeDownload(for: webster.id)
+        let websterMetadata = [
+            webster.formattedEntryCount,
+            webster.formattedSize,
+            webster.license,
+        ].compactMap { $0 }.joined(separator: " · ")
 
         return ScrollView {
             VStack(spacing: 20) {
@@ -1036,14 +1041,18 @@ public struct DictionaryRootView: View {
                             }
                             Text(webster.title)
                                 .font(.headline)
-                            Text("113k entries · 17.5 MB · Public domain")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                            if !websterMetadata.isEmpty {
+                                Text(websterMetadata)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                            }
                         }
                         Spacer(minLength: 0)
                     }
 
-                    Text("Classic English dictionary with authentic pronunciations, literary quotations, and etymologies.")
+                    Text(webster.subtitle)
                         .font(.caption)
                         .foregroundStyle(.secondary)
 

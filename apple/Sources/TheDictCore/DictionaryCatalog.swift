@@ -136,17 +136,17 @@ public enum DictionaryCatalog {
     public static let webster1913 = CatalogDictionary(
         id: "webster1913-sansolovyov",
         title: "Webster's 1913 Unabridged",
-        subtitle: "113,983 entries · Classic English dictionary with authentic pronunciations & etymologies (sansolovyov/websters1913)",
-        downloadURL: URL(string: "https://github.com/sansolovyov/websters1913/releases/download/v1.0/webster1913-mdict.zip")!,
-        format: .zip,
-        sizeBytes: 17_528_715,
+        subtitle: "Classic English dictionary with authentic pronunciations & etymologies",
+        downloadURL: URL(string: "https://github.com/sansolovyov/websters1913/releases/download/v1.1/webster1913.slob")!,
+        format: .slob,
+        sizeBytes: 19_519_413,
         entryCount: 113_983,
         languageDescription: "English",
         license: "Public Domain",
         status: "stable",
         source: .featured,
         isStarter: true,
-        matchKeywords: ["webster", "1913", "english", "unabridged", "mdict", "sansolovyov"]
+        matchKeywords: ["webster", "1913", "english", "unabridged", "slob", "sansolovyov"]
     )
 
     /// Always-available offline curated dictionaries.

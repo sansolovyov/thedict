@@ -258,6 +258,20 @@ private struct CatalogItemRow: View {
     let onDownload: () -> Void
     let onCancel: () -> Void
 
+    private var metadataLine: String {
+        var parts: [String] = []
+        if let entries = item.formattedEntryCount {
+            parts.append(entries)
+        }
+        if let size = item.formattedSize {
+            parts.append(size)
+        }
+        if let license = item.license, item.source == .featured {
+            parts.append(license)
+        }
+        return parts.joined(separator: " · ")
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 12) {
@@ -285,36 +299,19 @@ private struct CatalogItemRow: View {
                             .lineLimit(3)
                     }
 
-                    HStack(spacing: 6) {
-                        if let entries = item.formattedEntryCount {
-                            Text(entries)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        if let size = item.formattedSize {
-                            if item.formattedEntryCount != nil {
-                                Text("·")
-                                    .font(.caption)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            Text(size)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        if let license = item.license, item.source == .featured {
-                            Text("·")
-                                .font(.caption)
-                                .foregroundStyle(.tertiary)
-                            Text(license)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                    if !metadataLine.isEmpty {
+                        Text(metadataLine)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                     }
                 }
 
                 Spacer(minLength: 8)
 
                 trailingControl
+                    .fixedSize()
             }
 
             if let download = activeDownload {

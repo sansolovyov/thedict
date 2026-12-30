@@ -72,8 +72,8 @@ pub fn importBytesToDictDb(
     var label: []const u8 = "";
     var description: []const u8 = "";
     for (0..tag_count) |_| {
-        const k = try readTinyText(data, &pos);
-        const v = try readTinyText(data, &pos);
+        const k = std.mem.trimEnd(u8, try readTinyText(data, &pos), "\x00");
+        const v = std.mem.trimEnd(u8, try readTinyText(data, &pos), "\x00");
         if (std.mem.eql(u8, k, "label") and v.len > 0) label = v;
         if (std.mem.eql(u8, k, "description") and v.len > 0) description = v;
     }
@@ -182,16 +182,22 @@ pub fn importBytesToDictDb(
         };
         defer allocator.free(decomp);
 
-        // Index item slices inside decompressed bin
+        // Index item slices inside decompressed bin.
+        // Standard SLOB decompressed bin begins with item_count big-endian u32 offsets
+        // relative to data_start = item_count * 4, followed by [u32 big-endian len][bytes] items.
+        const data_start = item_count * 4;
+        if (decomp.len < data_start) return error.CorruptSlobFile;
+
         var item_slices = try allocator.alloc([]const u8, item_count);
         defer allocator.free(item_slices);
-        var ip: usize = 0;
         for (0..item_count) |item_i| {
-            if (ip + 4 > decomp.len) return error.CorruptSlobFile;
-            const len: usize = readInt(u32, decomp, &ip);
-            if (ip + len > decomp.len) return error.CorruptSlobFile;
-            item_slices[item_i] = decomp[ip .. ip + len];
-            ip += len;
+            const item_off: usize = std.mem.readInt(u32, decomp[item_i * 4 ..][0..4], .big);
+            if (item_off > decomp.len - data_start) return error.CorruptSlobFile;
+            var p = data_start + item_off;
+            if (decomp.len - p < 4) return error.CorruptSlobFile;
+            const len: usize = readInt(u32, decomp, &p);
+            if (decomp.len - p < len) return error.CorruptSlobFile;
+            item_slices[item_i] = decomp[p .. p + len];
         }
 
         // Write each ref in this bin
@@ -295,12 +301,12 @@ test "slob importer handles zlib bins, css resources, and alias refs" {
     try appendTinyText(&slob_buf, gpa, "utf-8");
     try appendTinyText(&slob_buf, gpa, "zlib");
 
-    // Tags: label, description
+    // Tags: label (NUL-padded as in standard SLOB), description
     try slob_buf.append(gpa, 2);
     try appendTinyText(&slob_buf, gpa, "label");
-    try appendTinyText(&slob_buf, gpa, "Mini Slob Dict");
+    try appendTinyText(&slob_buf, gpa, "Mini Slob Dict\x00\x00\x00\x00");
     try appendTinyText(&slob_buf, gpa, "description");
-    try appendTinyText(&slob_buf, gpa, "A synthetic Slob test dictionary");
+    try appendTinyText(&slob_buf, gpa, "A synthetic Slob test dictionary\x00\x00");
 
     // Content types: 0 = text/html, 1 = text/css
     try slob_buf.append(gpa, 2);
@@ -330,11 +336,13 @@ test "slob importer handles zlib bins, css resources, and alias refs" {
     try appendInt(u16, &refs_data, gpa, 1);
     try appendText(&refs_data, gpa, "");
 
-    // Build 1 zlib bin with 2 items
+    // Build 1 zlib bin with 2 items (spec-compliant: item_count * u32 big-endian offset table + payloads)
     var raw_bin: std.ArrayList(u8) = .empty;
     defer raw_bin.deinit(gpa);
     const art_html = "<div class=\"entry\"><span class=\"def\">Finding valuable things not sought for.</span></div>";
     const css_body = ".entry { font-style: normal; }";
+    try appendInt(u32, &raw_bin, gpa, 0); // offset of item 0
+    try appendInt(u32, &raw_bin, gpa, @intCast(4 + art_html.len)); // offset of item 1
     try appendInt(u32, &raw_bin, gpa, @intCast(art_html.len));
     try raw_bin.appendSlice(gpa, art_html);
     try appendInt(u32, &raw_bin, gpa, @intCast(css_body.len));
@@ -380,6 +388,7 @@ test "slob importer handles zlib bins, css resources, and alias refs" {
     var meta = try r.readMeta();
     defer meta.deinit(gpa);
     try std.testing.expectEqualStrings("Mini Slob Dict", meta.title);
+    try std.testing.expectEqualStrings("A synthetic Slob test dictionary", meta.description);
     try std.testing.expectEqualStrings("slob", meta.source_format);
     try std.testing.expectEqual(@as(i64, 1), meta.entry_count);
     try std.testing.expectEqual(@as(i64, 2), meta.headword_count);
