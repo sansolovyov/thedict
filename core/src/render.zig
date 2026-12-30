@@ -639,7 +639,16 @@ pub fn renderDocumentWithFooter(
         try w.writeAll("\">\n");
         const rewritten_css = try rewriteCssUrls(allocator, sec.css, sec.dict_id);
         defer allocator.free(rewritten_css);
-        try w.writeAll(rewritten_css);
+        const scope_sel = try formatDictScopeSelector(allocator, sec.dict_id);
+        defer allocator.free(scope_sel);
+        const scoped_css = try scopeDictionaryCss(
+            allocator,
+            rewritten_css,
+            scope_sel,
+            sec.css_mode == .dict_with_theme,
+        );
+        defer allocator.free(scoped_css);
+        try w.writeAll(scoped_css);
         try w.writeAll("\n</style>\n");
     }
 
@@ -1258,6 +1267,726 @@ fn appendResourceUrl(
     }
 }
 
+/// Build the CSS scope selector for a dictionary's body container: `#td-dict-<escaped_id> .td-body`.
+pub fn formatDictScopeSelector(allocator: Allocator, dict_id: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "#td-dict-");
+    for (dict_id) |c| {
+        if (std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c >= 0x80) {
+            try out.append(allocator, c);
+        } else {
+            try out.append(allocator, '\\');
+            try out.append(allocator, c);
+        }
+    }
+    try out.appendSlice(allocator, " .td-body");
+    return try out.toOwnedSlice(allocator);
+}
+
+/// Scope a dictionary stylesheet to `scope_selector` (e.g. `#td-dict-foo .td-body`) so that
+/// no rule can leak onto `<html>`, `<body>`, header chrome, or sibling dictionaries.
+///
+/// - Preserves comments, quoted strings, `@charset`, `@import`, `@font-face`, `@keyframes`,
+///   and `@-webkit-keyframes` untouched.
+/// - Recursively scopes rules inside nested conditional/grouping at-rules (`@media`, `@supports`,
+///   `@container`, `@layer`, `@document`).
+/// - Rewrites bare `html`, `body`, `:root` to `scope_selector`, preserves theme-qualified
+///   ancestor selectors (e.g. `body.night .w1913`, `.night_mode .w1913`, `[data-theme="dark"] .w1913`,
+///   `body.td-theme-dark .foo`) ahead of `scope_selector`, and prefixes all other selectors with
+///   `scope_selector`.
+/// - When `strip_root_box_props` is true (`.dict_with_theme` mode), strips hard-coded
+///   `background`, `background-color`, `color`, `margin*`, and `padding*` declarations from
+///   rules targeting the root (`html`/`body`/`:root`) so the dictionary sits cleanly on TheDict's
+///   Light / Sepia / Dark canvas while preserving all other styles and custom properties.
+pub fn scopeDictionaryCss(
+    allocator: Allocator,
+    css: []const u8,
+    scope_selector: []const u8,
+    strip_root_box_props: bool,
+) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.ensureTotalCapacity(allocator, css.len + 128);
+    try scopeCssBlock(allocator, &out, css, scope_selector, strip_root_box_props);
+    return try out.toOwnedSlice(allocator);
+}
+
+fn scopeCssBlock(
+    allocator: Allocator,
+    out: *std.ArrayList(u8),
+    css: []const u8,
+    scope_selector: []const u8,
+    strip_root_box_props: bool,
+) !void {
+    var i: usize = 0;
+    while (i < css.len) {
+        // Copy whitespace verbatim
+        if (isHtmlSpace(css[i])) {
+            try out.append(allocator, css[i]);
+            i += 1;
+            continue;
+        }
+        // Copy comments verbatim
+        if (i + 1 < css.len and css[i] == '/' and css[i + 1] == '*') {
+            const end = skipCssComment(css, i);
+            try out.appendSlice(allocator, css[i..end]);
+            i = end;
+            continue;
+        }
+        // At-rule
+        if (css[i] == '@') {
+            const at_start = i;
+            i += 1;
+            const name_start = i;
+            while (i < css.len and isCssIdentChar(css[i])) : (i += 1) {}
+            const at_name = css[name_start..i];
+
+            // Scan prelude until ';' or '{'
+            const prelude_end = scanCssUntil(css, i, ";{");
+            if (prelude_end >= css.len) {
+                try out.appendSlice(allocator, css[at_start..]);
+                break;
+            }
+            if (css[prelude_end] == ';') {
+                try out.appendSlice(allocator, css[at_start .. prelude_end + 1]);
+                i = prelude_end + 1;
+                continue;
+            }
+            // Block at-rule: '{' ... matching '}'
+            const block_open = prelude_end;
+            const block_close = findMatchingBrace(css, block_open);
+            if (isNestedGroupingAtRule(at_name)) {
+                try out.appendSlice(allocator, css[at_start .. block_open + 1]);
+                const inner = css[block_open + 1 .. block_close];
+                try scopeCssBlock(allocator, out, inner, scope_selector, strip_root_box_props);
+                if (block_close < css.len) {
+                    try out.append(allocator, '}');
+                    i = block_close + 1;
+                } else {
+                    i = css.len;
+                }
+            } else {
+                // Opaque at-rule (@font-face, @keyframes, @-webkit-keyframes, @page, etc.)
+                const end_pos = if (block_close < css.len) block_close + 1 else css.len;
+                try out.appendSlice(allocator, css[at_start..end_pos]);
+                i = end_pos;
+            }
+            continue;
+        }
+
+        // Qualified rule: selector list followed by '{ ... }'
+        const sel_start = i;
+        const brace_pos = scanCssUntil(css, i, "{};");
+        if (brace_pos >= css.len) {
+            try out.appendSlice(allocator, css[sel_start..]);
+            break;
+        }
+        if (css[brace_pos] != '{') {
+            // Stray ';' or '}' in malformed CSS: emit and advance
+            try out.appendSlice(allocator, css[sel_start .. brace_pos + 1]);
+            i = brace_pos + 1;
+            continue;
+        }
+        const block_close = findMatchingBrace(css, brace_pos);
+        const raw_selectors = css[sel_start..brace_pos];
+        const raw_decls = css[brace_pos + 1 .. block_close];
+        i = if (block_close < css.len) block_close + 1 else css.len;
+
+        try emitScopedQualifiedRule(
+            allocator,
+            out,
+            raw_selectors,
+            raw_decls,
+            scope_selector,
+            strip_root_box_props,
+        );
+    }
+}
+
+fn emitScopedQualifiedRule(
+    allocator: Allocator,
+    out: *std.ArrayList(u8),
+    raw_selectors: []const u8,
+    raw_decls: []const u8,
+    scope_selector: []const u8,
+    strip_root_box_props: bool,
+) !void {
+    var root_sels: std.ArrayList([]u8) = .empty;
+    defer {
+        for (root_sels.items) |s| allocator.free(s);
+        root_sels.deinit(allocator);
+    }
+    var normal_sels: std.ArrayList([]u8) = .empty;
+    defer {
+        for (normal_sels.items) |s| allocator.free(s);
+        normal_sels.deinit(allocator);
+    }
+
+    // Split raw_selectors by top-level commas (ignoring (), [], quotes, comments)
+    var part_start: usize = 0;
+    var j: usize = 0;
+    var paren_depth: usize = 0;
+    var bracket_depth: usize = 0;
+    while (j <= raw_selectors.len) {
+        const at_end = j == raw_selectors.len;
+        if (!at_end) {
+            const c = raw_selectors[j];
+            if (c == '/' and j + 1 < raw_selectors.len and raw_selectors[j + 1] == '*') {
+                j = skipCssComment(raw_selectors, j);
+                continue;
+            }
+            if (c == '"' or c == '\'') {
+                j = skipCssString(raw_selectors, j);
+                continue;
+            }
+            if (c == '(') {
+                paren_depth += 1;
+                j += 1;
+                continue;
+            }
+            if (c == ')' and paren_depth > 0) {
+                paren_depth -= 1;
+                j += 1;
+                continue;
+            }
+            if (c == '[') {
+                bracket_depth += 1;
+                j += 1;
+                continue;
+            }
+            if (c == ']' and bracket_depth > 0) {
+                bracket_depth -= 1;
+                j += 1;
+                continue;
+            }
+            if (c != ',' or paren_depth != 0 or bracket_depth != 0) {
+                j += 1;
+                continue;
+            }
+        }
+
+        const slice = trimCssSelector(raw_selectors[part_start..j]);
+        if (slice.len > 0) {
+            const scoped = try scopeSingleSelector(allocator, slice, scope_selector);
+            if (scoped.targets_root) {
+                try root_sels.append(allocator, scoped.selector);
+            } else {
+                try normal_sels.append(allocator, scoped.selector);
+            }
+        }
+        j += 1;
+        part_start = j;
+    }
+
+    if (root_sels.items.len == 0 and normal_sels.items.len == 0) return;
+
+    // Fast path: no stripping needed (or no root selectors) -> emit in original grouping
+    if (!strip_root_box_props or root_sels.items.len == 0) {
+        var first = true;
+        for (root_sels.items) |s| {
+            if (!first) try out.appendSlice(allocator, ", ");
+            try out.appendSlice(allocator, s);
+            first = false;
+        }
+        for (normal_sels.items) |s| {
+            if (!first) try out.appendSlice(allocator, ", ");
+            try out.appendSlice(allocator, s);
+            first = false;
+        }
+        try out.appendSlice(allocator, " {");
+        try out.appendSlice(allocator, raw_decls);
+        try out.append(allocator, '}');
+        return;
+    }
+
+    // Emit root-targeting selectors with root box/color properties stripped
+    const filtered_decls = try stripRootBoxDeclarations(allocator, raw_decls);
+    defer allocator.free(filtered_decls);
+    if (std.mem.trim(u8, filtered_decls, " \t\r\n").len > 0) {
+        for (root_sels.items, 0..) |s, idx| {
+            if (idx > 0) try out.appendSlice(allocator, ", ");
+            try out.appendSlice(allocator, s);
+        }
+        try out.appendSlice(allocator, " {");
+        try out.appendSlice(allocator, filtered_decls);
+        try out.append(allocator, '}');
+    }
+
+    // If the rule also had non-root selectors, emit them with full declarations
+    if (normal_sels.items.len > 0) {
+        if (std.mem.trim(u8, filtered_decls, " \t\r\n").len > 0) {
+            try out.append(allocator, '\n');
+        }
+        for (normal_sels.items, 0..) |s, idx| {
+            if (idx > 0) try out.appendSlice(allocator, ", ");
+            try out.appendSlice(allocator, s);
+        }
+        try out.appendSlice(allocator, " {");
+        try out.appendSlice(allocator, raw_decls);
+        try out.append(allocator, '}');
+    }
+}
+
+const ScopedSelector = struct {
+    selector: []u8,
+    targets_root: bool,
+};
+
+fn scopeSingleSelector(
+    allocator: Allocator,
+    sel: []const u8,
+    scope_selector: []const u8,
+) !ScopedSelector {
+    // 1. Leading `[data-theme...]` attribute selector (lives on <html> or <body>)
+    if (sel.len > 1 and sel[0] == '[' and text.startsWithIgnoreCase(sel[1..], "data-theme")) {
+        const end_br = scanCssBracket(sel, 0);
+        const prefix = sel[0..end_br];
+        const rest = std.mem.trimStart(u8, sel[end_br..], " \t\r\n");
+        return try scopeWithAncestorPrefix(allocator, prefix, rest, scope_selector);
+    }
+
+    // 2. Leading `html`
+    if (startsWithKeyword(sel, "html")) {
+        const after_html = sel[4..];
+        if (after_html.len > 0 and isQualifierStart(after_html[0])) {
+            const comp_end = scanCompoundEnd(sel, 0);
+            const prefix = sel[0..comp_end];
+            const rest = std.mem.trimStart(u8, sel[comp_end..], " \t\r\n");
+            return try scopeWithAncestorPrefix(allocator, prefix, rest, scope_selector);
+        }
+        // Bare `html`: strip `html` and optional `>` / whitespace, then check for `body`
+        const rest = stripOptionalChildCombinator(std.mem.trimStart(u8, after_html, " \t\r\n"));
+        if (rest.len == 0) {
+            return .{
+                .selector = try allocator.dupe(u8, scope_selector),
+                .targets_root = true,
+            };
+        }
+        if (startsWithKeyword(rest, "body")) {
+            return try scopeLeadingBody(allocator, rest, scope_selector);
+        }
+        return .{
+            .selector = try std.fmt.allocPrint(allocator, "{s} {s}", .{ scope_selector, std.mem.trimStart(u8, after_html, " \t\r\n") }),
+            .targets_root = false,
+        };
+    }
+
+    // 3. Leading `body`
+    if (startsWithKeyword(sel, "body")) {
+        return try scopeLeadingBody(allocator, sel, scope_selector);
+    }
+
+    // 4. Leading `:root`
+    if (startsWithKeyword(sel, ":root")) {
+        const rest = std.mem.trimStart(u8, sel[5..], " \t\r\n");
+        if (rest.len == 0) {
+            return .{
+                .selector = try allocator.dupe(u8, scope_selector),
+                .targets_root = true,
+            };
+        }
+        return .{
+            .selector = try std.fmt.allocPrint(allocator, "{s} {s}", .{ scope_selector, rest }),
+            .targets_root = false,
+        };
+    }
+
+    // 5. Leading known <body> theme class (e.g. `.night .w1913`, `.night_mode .w1913`, `.td-theme-dark .foo`)
+    const theme_classes = [_][]const u8{
+        ".night_mode",
+        ".night",
+        ".td-theme-dark",
+        ".td-theme-light",
+        ".td-theme-sepia",
+    };
+    for (theme_classes) |tc| {
+        if (startsWithKeyword(sel, tc)) {
+            const comp_end = scanCompoundEnd(sel, 0);
+            const prefix = sel[0..comp_end];
+            const rest = std.mem.trimStart(u8, sel[comp_end..], " \t\r\n");
+            return try scopeWithAncestorPrefix(allocator, prefix, rest, scope_selector);
+        }
+    }
+
+    // 6. Standard selector -> prefix with `<scope_selector> `
+    return .{
+        .selector = try std.fmt.allocPrint(allocator, "{s} {s}", .{ scope_selector, sel }),
+        .targets_root = false,
+    };
+}
+
+fn scopeLeadingBody(
+    allocator: Allocator,
+    sel: []const u8,
+    scope_selector: []const u8,
+) !ScopedSelector {
+    const after_body = sel[4..];
+    if (after_body.len == 0) {
+        return .{
+            .selector = try allocator.dupe(u8, scope_selector),
+            .targets_root = true,
+        };
+    }
+    // `body.night ...`, `body.td-theme-dark ...`, `body[data-theme="dark"] ...`, `body#id ...`:
+    // keep `body<qualifiers>` as an ancestor ahead of `scope_selector` so theme classes on <body> work.
+    if (after_body[0] == '.' or after_body[0] == '[' or after_body[0] == '#') {
+        const comp_end = scanCompoundEnd(sel, 0);
+        const prefix = sel[0..comp_end];
+        const rest = std.mem.trimStart(u8, sel[comp_end..], " \t\r\n");
+        if (rest.len == 0) {
+            return .{
+                .selector = try std.fmt.allocPrint(allocator, "{s} {s}", .{ prefix, scope_selector }),
+                .targets_root = true,
+            };
+        }
+        return .{
+            .selector = try std.fmt.allocPrint(allocator, "{s} {s} {s}", .{ prefix, scope_selector, rest }),
+            .targets_root = false,
+        };
+    }
+    // `body:hover`, `body::after`, `body:not(.x) p`
+    if (after_body[0] == ':') {
+        const comp_end = scanCompoundEnd(sel, 0);
+        const pseudo = sel[4..comp_end];
+        const rest = std.mem.trimStart(u8, sel[comp_end..], " \t\r\n");
+        if (rest.len == 0) {
+            return .{
+                .selector = try std.fmt.allocPrint(allocator, "{s}{s}", .{ scope_selector, pseudo }),
+                .targets_root = true,
+            };
+        }
+        return .{
+            .selector = try std.fmt.allocPrint(allocator, "{s}{s} {s}", .{ scope_selector, pseudo, rest }),
+            .targets_root = false,
+        };
+    }
+    // Bare `body` followed by whitespace or combinator (`body a`, `body > p`)
+    const rest = std.mem.trimStart(u8, after_body, " \t\r\n");
+    if (rest.len == 0) {
+        return .{
+            .selector = try allocator.dupe(u8, scope_selector),
+            .targets_root = true,
+        };
+    }
+    return .{
+        .selector = try std.fmt.allocPrint(allocator, "{s} {s}", .{ scope_selector, rest }),
+        .targets_root = false,
+    };
+}
+
+fn scopeWithAncestorPrefix(
+    allocator: Allocator,
+    prefix: []const u8,
+    rest_in: []const u8,
+    scope_selector: []const u8,
+) !ScopedSelector {
+    if (rest_in.len == 0) {
+        return .{
+            .selector = try std.fmt.allocPrint(allocator, "{s} {s}", .{ prefix, scope_selector }),
+            .targets_root = true,
+        };
+    }
+    // If `rest` is `body` or `> body` (e.g. `html[data-theme="dark"] body` or `html[data-theme="dark"] body .foo`)
+    const after_comb = stripOptionalChildCombinator(rest_in);
+    if (startsWithKeyword(after_comb, "body")) {
+        const body_scoped = try scopeLeadingBody(allocator, after_comb, scope_selector);
+        defer allocator.free(body_scoped.selector);
+        return .{
+            .selector = try std.fmt.allocPrint(allocator, "{s} {s}", .{ prefix, body_scoped.selector }),
+            .targets_root = body_scoped.targets_root,
+        };
+    }
+    return .{
+        .selector = try std.fmt.allocPrint(allocator, "{s} {s} {s}", .{ prefix, scope_selector, rest_in }),
+        .targets_root = false,
+    };
+}
+
+fn stripRootBoxDeclarations(allocator: Allocator, decls: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < decls.len) {
+        // Scan one declaration up to ';' (respecting comments, strings, parens)
+        const decl_start = i;
+        var paren_depth: usize = 0;
+        while (i < decls.len) {
+            const c = decls[i];
+            if (c == '/' and i + 1 < decls.len and decls[i + 1] == '*') {
+                i = skipCssComment(decls, i);
+                continue;
+            }
+            if (c == '"' or c == '\'') {
+                i = skipCssString(decls, i);
+                continue;
+            }
+            if (c == '(') {
+                paren_depth += 1;
+                i += 1;
+                continue;
+            }
+            if (c == ')' and paren_depth > 0) {
+                paren_depth -= 1;
+                i += 1;
+                continue;
+            }
+            if (c == ';' and paren_depth == 0) {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        const decl = decls[decl_start..i];
+        if (extractCssPropertyName(decl)) |prop| {
+            if (isRootBoxProperty(prop)) continue;
+        }
+        try out.appendSlice(allocator, decl);
+    }
+
+    return try out.toOwnedSlice(allocator);
+}
+
+fn extractCssPropertyName(decl: []const u8) ?[]const u8 {
+    var i: usize = 0;
+    while (i < decl.len) {
+        if (isHtmlSpace(decl[i])) {
+            i += 1;
+            continue;
+        }
+        if (decl[i] == '/' and i + 1 < decl.len and decl[i + 1] == '*') {
+            i = skipCssComment(decl, i);
+            continue;
+        }
+        break;
+    }
+    const name_start = i;
+    while (i < decl.len and decl[i] != ':' and !isHtmlSpace(decl[i])) : (i += 1) {}
+    const name_end = i;
+    if (name_end == name_start) return null;
+    while (i < decl.len) {
+        if (isHtmlSpace(decl[i])) {
+            i += 1;
+            continue;
+        }
+        if (decl[i] == '/' and i + 1 < decl.len and decl[i + 1] == '*') {
+            i = skipCssComment(decl, i);
+            continue;
+        }
+        if (decl[i] == ':') return decl[name_start..name_end];
+        return null;
+    }
+    return null;
+}
+
+fn isRootBoxProperty(prop: []const u8) bool {
+    const blocked = [_][]const u8{
+        "background",
+        "background-color",
+        "color",
+        "margin",
+        "margin-top",
+        "margin-right",
+        "margin-bottom",
+        "margin-left",
+        "padding",
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+    };
+    for (blocked) |b| {
+        if (std.ascii.eqlIgnoreCase(prop, b)) return true;
+    }
+    return false;
+}
+
+fn isNestedGroupingAtRule(name: []const u8) bool {
+    const nested = [_][]const u8{
+        "media",
+        "supports",
+        "container",
+        "layer",
+        "document",
+        "-moz-document",
+    };
+    for (nested) |n| {
+        if (std.ascii.eqlIgnoreCase(name, n)) return true;
+    }
+    return false;
+}
+
+fn trimCssSelector(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    while (s.len >= 2 and s[0] == '/' and s[1] == '*') {
+        const end = skipCssComment(s, 0);
+        s = std.mem.trimStart(u8, s[end..], " \t\r\n");
+    }
+    while (s.len >= 2 and s[s.len - 2] == '*' and s[s.len - 1] == '/') {
+        if (std.mem.lastIndexOf(u8, s[0 .. s.len - 2], "/*")) |open| {
+            s = std.mem.trimEnd(u8, s[0..open], " \t\r\n");
+        } else break;
+    }
+    return s;
+}
+
+fn startsWithKeyword(s: []const u8, kw: []const u8) bool {
+    if (s.len < kw.len) return false;
+    if (!std.ascii.eqlIgnoreCase(s[0..kw.len], kw)) return false;
+    if (s.len == kw.len) return true;
+    return !isCssIdentChar(s[kw.len]);
+}
+
+fn isCssIdentChar(c: u8) bool {
+    return std.ascii.isAlphanumeric(c) or c == '-' or c == '_' or c >= 0x80;
+}
+
+fn isQualifierStart(c: u8) bool {
+    return c == '.' or c == '#' or c == '[' or c == ':';
+}
+
+fn stripOptionalChildCombinator(s: []const u8) []const u8 {
+    if (s.len > 0 and s[0] == '>') {
+        return std.mem.trimStart(u8, s[1..], " \t\r\n");
+    }
+    return s;
+}
+
+fn scanCompoundEnd(s: []const u8, start: usize) usize {
+    var i = start;
+    while (i < s.len) {
+        const c = s[i];
+        if (isHtmlSpace(c) or c == '>' or c == '+' or c == '~' or c == ',') break;
+        if (c == '[') {
+            i = scanCssBracket(s, i);
+            continue;
+        }
+        if (c == '(') {
+            i = scanCssParen(s, i);
+            continue;
+        }
+        i += 1;
+    }
+    return i;
+}
+
+fn scanCssBracket(s: []const u8, start: usize) usize {
+    var i = start + 1;
+    var depth: usize = 1;
+    while (i < s.len and depth > 0) {
+        const c = s[i];
+        if (c == '"' or c == '\'') {
+            i = skipCssString(s, i);
+            continue;
+        }
+        if (c == '[') depth += 1 else if (c == ']') depth -= 1;
+        i += 1;
+    }
+    return i;
+}
+
+fn scanCssParen(s: []const u8, start: usize) usize {
+    var i = start + 1;
+    var depth: usize = 1;
+    while (i < s.len and depth > 0) {
+        const c = s[i];
+        if (c == '"' or c == '\'') {
+            i = skipCssString(s, i);
+            continue;
+        }
+        if (c == '(') depth += 1 else if (c == ')') depth -= 1;
+        i += 1;
+    }
+    return i;
+}
+
+fn skipCssComment(s: []const u8, start: usize) usize {
+    if (std.mem.indexOfPos(u8, s, start + 2, "*/")) |end| {
+        return end + 2;
+    }
+    return s.len;
+}
+
+fn skipCssString(s: []const u8, start: usize) usize {
+    const quote = s[start];
+    var i = start + 1;
+    while (i < s.len) : (i += 1) {
+        if (s[i] == '\\' and i + 1 < s.len) {
+            i += 1;
+            continue;
+        }
+        if (s[i] == quote) return i + 1;
+    }
+    return s.len;
+}
+
+fn scanCssUntil(s: []const u8, start: usize, stop_chars: []const u8) usize {
+    var i = start;
+    var paren_depth: usize = 0;
+    var bracket_depth: usize = 0;
+    while (i < s.len) {
+        const c = s[i];
+        if (c == '/' and i + 1 < s.len and s[i + 1] == '*') {
+            i = skipCssComment(s, i);
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            i = skipCssString(s, i);
+            continue;
+        }
+        if (c == '(') {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if (c == ')' and paren_depth > 0) {
+            paren_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if (c == '[') {
+            bracket_depth += 1;
+            i += 1;
+            continue;
+        }
+        if (c == ']' and bracket_depth > 0) {
+            bracket_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if (paren_depth == 0 and bracket_depth == 0 and std.mem.indexOfScalar(u8, stop_chars, c) != null) {
+            return i;
+        }
+        i += 1;
+    }
+    return s.len;
+}
+
+fn findMatchingBrace(s: []const u8, open_brace: usize) usize {
+    var i = open_brace + 1;
+    var depth: usize = 1;
+    while (i < s.len) {
+        const c = s[i];
+        if (c == '/' and i + 1 < s.len and s[i + 1] == '*') {
+            i = skipCssComment(s, i);
+            continue;
+        }
+        if (c == '"' or c == '\'') {
+            i = skipCssString(s, i);
+            continue;
+        }
+        if (c == '{') {
+            depth += 1;
+        } else if (c == '}') {
+            depth -= 1;
+            if (depth == 0) return i;
+        }
+        i += 1;
+    }
+    return s.len;
+}
+
 /// Rewrite relative `url(...)` references inside dictionary CSS (e.g. `@font-face` fonts, background images)
 /// to `url("thedict-res://<dict_id>/<path>")`.
 fn rewriteCssUrls(allocator: Allocator, css: []const u8, dict_id: []const u8) ![]u8 {
@@ -1735,4 +2464,125 @@ test "renderDocument emits isolated pronunciation bar with IPA pill, respelling,
     try std.testing.expect(std.mem.indexOf(u8, html, "<span class=\"td-pron-respell\">sehr-uhn-DIP-ih-tee</span>") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<span class=\"td-pron-stress\">DIP</span>") != null);
     try std.testing.expect(std.mem.indexOf(u8, html, "<script") == null);
+}
+
+test "scopeDictionaryCss scopes body, element, @media, @font-face, @keyframes, and theme ancestors" {
+    const gpa = std.testing.allocator;
+    const scope = "#td-dict-freedict .td-body";
+
+    const css =
+        \\@charset "UTF-8";
+        \\@import url("extra.css");
+        \\/* FreeDict default + night rules */
+        \\@font-face { font-family: 'DictFont'; src: url("fonts/a.woff2"); }
+        \\@keyframes fadeIn { from { opacity: 0; } 50% { opacity: 0.5; } to { opacity: 1; } }
+        \\@-webkit-keyframes pulse { 0% { opacity: 0; } 100% { opacity: 1; } }
+        \\body {
+        \\  background-color: white;
+        \\  color: black;
+        \\  margin: 1rem;
+        \\  padding: 0;
+        \\  font-family: sans-serif;
+        \\}
+        \\html, body { background: #000; line-height: 1.5; }
+        \\:root { --dict-accent: maroon; background: red; }
+        \\body a { color: #002bb8; }
+        \\body > p { margin-bottom: 0.5em; }
+        \\body.night .w1913, .night_mode .w1913, [data-theme="dark"] .w1913 { --fg: #ECE6DB; }
+        \\body.td-theme-dark .entry { color: #eee; }
+        \\.pron, a:visited { color: maroon; }
+        \\tbody tr { border-bottom: 1px solid #ccc; }
+        \\@media (prefers-color-scheme: dark) {
+        \\  .w1913 { --bg: #1A1917; --fg: #ECE6DB; }
+        \\  body { background: black; font-weight: 400; }
+        \\}
+        \\@supports (display: grid) {
+        \\  .grid { display: grid; }
+        \\}
+    ;
+
+    // 1. dict_with_theme mode (strip_root_box_props = true)
+    const themed = try scopeDictionaryCss(gpa, css, scope, true);
+    defer gpa.free(themed);
+
+    // @charset, @import, @font-face, @keyframes untouched
+    try std.testing.expect(std.mem.indexOf(u8, themed, "@charset \"UTF-8\";") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "@import url(\"extra.css\");") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "@font-face { font-family: 'DictFont'; src: url(\"fonts/a.woff2\"); }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "@keyframes fadeIn { from { opacity: 0; } 50% { opacity: 0.5; } to { opacity: 1; } }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "@-webkit-keyframes pulse { 0% { opacity: 0; } 100% { opacity: 1; } }") != null);
+
+    // body/html/:root rewritten to scope and root box/color properties stripped (keeping font-family, line-height, --vars)
+    try std.testing.expect(std.mem.indexOf(u8, themed, "#td-dict-freedict .td-body {") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "font-family: sans-serif;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "line-height: 1.5;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "--dict-accent: maroon;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "background-color: white") == null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "color: black") == null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "margin: 1rem") == null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "background: #000") == null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "background: red") == null);
+
+    // Descendant selectors from body, element selectors, and tbody (not matching body!)
+    try std.testing.expect(std.mem.indexOf(u8, themed, "#td-dict-freedict .td-body a { color: #002bb8; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "#td-dict-freedict .td-body > p { margin-bottom: 0.5em; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "#td-dict-freedict .td-body .pron, #td-dict-freedict .td-body a:visited { color: maroon; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "#td-dict-freedict .td-body tbody tr { border-bottom: 1px solid #ccc; }") != null);
+
+    // Theme ancestor selectors preserved ahead of scope selector
+    try std.testing.expect(std.mem.indexOf(u8, themed, "body.night #td-dict-freedict .td-body .w1913, .night_mode #td-dict-freedict .td-body .w1913, [data-theme=\"dark\"] #td-dict-freedict .td-body .w1913 { --fg: #ECE6DB; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "body.td-theme-dark #td-dict-freedict .td-body .entry { color: #eee; }") != null);
+
+    // Nested @media and @supports recursively scoped
+    try std.testing.expect(std.mem.indexOf(u8, themed, "#td-dict-freedict .td-body .w1913 { --bg: #1A1917; --fg: #ECE6DB; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "font-weight: 400;") != null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "background: black") == null);
+    try std.testing.expect(std.mem.indexOf(u8, themed, "#td-dict-freedict .td-body .grid { display: grid; }") != null);
+
+    // 2. dict_raw mode (strip_root_box_props = false): still scoped, but keeps background/color/margin
+    const raw = try scopeDictionaryCss(gpa, "body { background-color: black; color: #ddd; margin: 1rem; }\na { color: gold; }", scope, false);
+    defer gpa.free(raw);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "#td-dict-freedict .td-body { background-color: black; color: #ddd; margin: 1rem; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, raw, "#td-dict-freedict .td-body a { color: gold; }") != null);
+}
+
+test "renderDocument isolates multi-dictionary CSS in dict_with_theme and dict_raw modes" {
+    const gpa = std.testing.allocator;
+
+    const html = try renderDocument(gpa, &.{
+        .{
+            .dict_id = "webster1913",
+            .dict_title = "Webster's 1913",
+            .headword = "book",
+            .html = "<div class=\"w1913\"><p>A collection of sheets.</p></div>",
+            .css = ".w1913 { --fg: #201D18; } body.night .w1913 { --fg: #ECE6DB; }",
+            .css_mode = .dict_with_theme,
+        },
+        .{
+            .dict_id = "freedict-eng-fra",
+            .dict_title = "FreeDict English - French",
+            .headword = "book",
+            .html = "<div class=\"entry\"><span class=\"orth\">book</span> <span class=\"pron\">bʊk</span></div>",
+            .css = "body { background-color: black; color: #a0a0a0; margin: 1rem; }\n.pron { color: maroon; }",
+            .css_mode = .dict_with_theme,
+        },
+        .{
+            .dict_id = "raw-slob",
+            .dict_title = "Raw Slob",
+            .headword = "book",
+            .html = "<div class=\"entry\">livre</div>",
+            .css = "body { background-color: #112233; color: #ffffff; }",
+            .css_mode = .dict_raw,
+        },
+    }, .light, 1.0);
+    defer gpa.free(html);
+
+    // Each dictionary's CSS is strictly scoped to its own #td-dict-<id> .td-body
+    try std.testing.expect(std.mem.indexOf(u8, html, "#td-dict-webster1913 .td-body .w1913 { --fg: #201D18; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "body.night #td-dict-webster1913 .td-body .w1913 { --fg: #ECE6DB; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, html, "#td-dict-freedict-eng-fra .td-body .pron { color: maroon; }") != null);
+    // FreeDict's body { background-color: black; ... } stripped in dict_with_theme -> cannot leak onto page body!
+    try std.testing.expect(std.mem.indexOf(u8, html, "background-color: black") == null);
+    // Raw Slob keeps its background-color, scoped strictly to #td-dict-raw-slob .td-body
+    try std.testing.expect(std.mem.indexOf(u8, html, "#td-dict-raw-slob .td-body { background-color: #112233; color: #ffffff; }") != null);
 }

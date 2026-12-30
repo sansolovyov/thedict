@@ -1727,7 +1727,7 @@ pub const Library = struct {
                 }
                 if (hits.len == 0) continue;
 
-                const css = try reader.getAllCss();
+                const css = try reader.getCssForTheme(theme == .dark);
                 defer self.allocator.free(css);
 
                 for (hits) |h| {
@@ -1775,7 +1775,7 @@ pub const Library = struct {
                         }
                         if (hits.len == 0) continue;
 
-                        const css = try reader.getAllCss();
+                        const css = try reader.getCssForTheme(theme == .dark);
                         defer self.allocator.free(css);
 
                         for (hits) |h| {
@@ -1882,7 +1882,7 @@ pub const Library = struct {
             var art = (try reader.getArticle(article_id)) orelse break;
             errdefer art.deinit(self.allocator);
 
-            const css = try reader.getAllCss();
+            const css = try reader.getCssForTheme(theme == .dark);
             const norm = try text.normalizeKey(self.allocator, headword);
             defer self.allocator.free(norm);
             const bookmarked = try self.isBookmarked(norm, dict_id);

@@ -1030,24 +1030,50 @@ pub const Reader = struct {
         };
     }
 
-    /// Fetch all CSS stylesheets stored in this dictionary concatenated together.
+    /// Fetch all CSS stylesheets stored in this dictionary concatenated together,
+    /// with base stylesheets ordered before dark-mode alternate stylesheets.
     pub fn getAllCss(self: *Reader) ![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(self.allocator);
+        return self.getCssForTheme(true);
+    }
+
+    /// Fetch CSS stylesheets stored in this dictionary filtered for the active theme.
+    /// - When `is_dark == false` (Light / Sepia), dark-only alternate stylesheets
+    ///   (e.g. `night.css`, `dark.css`, `*-night.css`, `*_dark.css`) are skipped.
+    /// - When `is_dark == true` (Dark), base stylesheets are emitted first and dark
+    ///   alternate stylesheets are appended after them so they cleanly override base rules
+    ///   regardless of alphabetical path order.
+    pub fn getCssForTheme(self: *Reader, is_dark: bool) ![]u8 {
+        var base_css: std.ArrayList(u8) = .empty;
+        errdefer base_css.deinit(self.allocator);
+        var dark_css: std.ArrayList(u8) = .empty;
+        defer dark_css.deinit(self.allocator);
 
         var stmt = try self.db.prepare(
-            "SELECT data FROM resources WHERE mime = 'text/css' OR path LIKE '%.css' ORDER BY path ASC;",
+            "SELECT path, data FROM resources WHERE mime = 'text/css' OR path LIKE '%.css' ORDER BY path ASC;",
         );
         defer stmt.deinit();
 
         while (try stmt.step()) {
-            const css = stmt.columnBlob(0);
-            if (css.len > 0) {
-                if (out.items.len > 0) try out.append(self.allocator, '\n');
-                try out.appendSlice(self.allocator, css);
+            const path = stmt.columnText(0);
+            const css = stmt.columnBlob(1);
+            if (css.len == 0) continue;
+
+            if (isDarkStylesheetPath(path)) {
+                if (!is_dark) continue;
+                if (dark_css.items.len > 0) try dark_css.append(self.allocator, '\n');
+                try dark_css.appendSlice(self.allocator, css);
+            } else {
+                if (base_css.items.len > 0) try base_css.append(self.allocator, '\n');
+                try base_css.appendSlice(self.allocator, css);
             }
         }
-        return try out.toOwnedSlice(self.allocator);
+
+        if (dark_css.items.len > 0) {
+            if (base_css.items.len > 0) try base_css.append(self.allocator, '\n');
+            try base_css.appendSlice(self.allocator, dark_css.items);
+        }
+
+        return try base_css.toOwnedSlice(self.allocator);
     }
 
     /// Full-text search inside article bodies using the `articles_fts` FTS5 table.
@@ -1118,6 +1144,31 @@ pub const Reader = struct {
         return try hits.toOwnedSlice(self.allocator);
     }
 };
+
+/// Returns true when `path`'s basename identifies a dark-mode-only alternate stylesheet
+/// (case-insensitive): `night.css`, `dark.css`, or ending with `-night.css`, `_night.css`,
+/// `-dark.css`, `_dark.css`.
+pub fn isDarkStylesheetPath(path: []const u8) bool {
+    var base = path;
+    if (std.mem.lastIndexOfAny(u8, base, "/\\")) |sep| {
+        base = base[sep + 1 ..];
+    }
+    if (std.ascii.eqlIgnoreCase(base, "night.css") or
+        std.ascii.eqlIgnoreCase(base, "dark.css"))
+    {
+        return true;
+    }
+    const suffixes = [_][]const u8{
+        "-night.css",
+        "_night.css",
+        "-dark.css",
+        "_dark.css",
+    };
+    for (suffixes) |suf| {
+        if (text.endsWithIgnoreCase(base, suf)) return true;
+    }
+    return false;
+}
 
 /// Build (or rebuild) the `articles_fts` FTS5 full-text index in-place for an existing `.thedict` file.
 /// Ensures `idx_headwords_article` exists so body hits can resolve their primary headword in O(log N).
@@ -1915,4 +1966,63 @@ test "dict_db buildBodyFtsIndex, searchBody, BM25, snippets, diacritics, and dro
         defer r.close();
         try std.testing.expect(!r.has_body_fts);
     }
+}
+
+test "dict_db getCssForTheme filters dark alternate stylesheets and orders them after base CSS" {
+    const gpa = std.testing.allocator;
+    const tmp_path = "/tmp/thedict_css_theme_test.thedict";
+    defer @import("fs_util.zig").removeFile(gpa, tmp_path);
+
+    // Classifier unit checks
+    try std.testing.expect(isDarkStylesheetPath("~/css/night.css"));
+    try std.testing.expect(isDarkStylesheetPath("dark.css"));
+    try std.testing.expect(isDarkStylesheetPath("styles/aard-night.css"));
+    try std.testing.expect(isDarkStylesheetPath("styles\\THEME_DARK.CSS"));
+    try std.testing.expect(isDarkStylesheetPath("dict_night.css"));
+    try std.testing.expect(isDarkStylesheetPath("dict-dark.css"));
+    try std.testing.expect(!isDarkStylesheetPath("~/css/default.css"));
+    try std.testing.expect(!isDarkStylesheetPath("webster1913.css"));
+    try std.testing.expect(!isDarkStylesheetPath("midnight.css"));
+    try std.testing.expect(!isDarkStylesheetPath("darkmode/style.css"));
+
+    {
+        var w = try Writer.create(gpa, tmp_path);
+        defer w.deinit();
+
+        const aid = try w.addArticle("<p>A written work.</p>", "A written work.");
+        try w.addHeadword("Book", aid, .primary);
+        // Note: "css/dark.css" sorts alphabetically BEFORE "css/default.css",
+        // while "css/night.css" sorts AFTER "css/default.css".
+        try w.addResource("css/dark.css", "text/css", "a { color: gold; }");
+        try w.addResource("css/default.css", "text/css", "body { background: white; color: black; }");
+        try w.addResource("css/night.css", "text/css", "body { background: black; color: #ddd; }");
+        try w.addResource("css/aard-night.css", "text/css", ".pron { color: orangered; }");
+        try w.addResource("css/midnight.css", "text/css", ".note { font-style: italic; }");
+        try w.finish("css-theme-test", "CSS Theme Test", "CSS", "", "slob");
+    }
+
+    var r = try Reader.open(gpa, tmp_path);
+    defer r.close();
+
+    // Light / Sepia (is_dark == false): only base stylesheets (default.css + midnight.css), NO dark alternates
+    const light_css = try r.getCssForTheme(false);
+    defer gpa.free(light_css);
+    try std.testing.expect(std.mem.indexOf(u8, light_css, "background: white") != null);
+    try std.testing.expect(std.mem.indexOf(u8, light_css, ".note { font-style: italic; }") != null);
+    try std.testing.expect(std.mem.indexOf(u8, light_css, "background: black") == null);
+    try std.testing.expect(std.mem.indexOf(u8, light_css, "color: gold") == null);
+    try std.testing.expect(std.mem.indexOf(u8, light_css, "orangered") == null);
+
+    // Dark (is_dark == true): base stylesheets FIRST, dark alternates AFTER (even though dark.css < default.css)
+    const dark_css = try r.getCssForTheme(true);
+    defer gpa.free(dark_css);
+    const default_pos = std.mem.indexOf(u8, dark_css, "background: white").?;
+    const midnight_pos = std.mem.indexOf(u8, dark_css, ".note { font-style: italic; }").?;
+    const dark_pos = std.mem.indexOf(u8, dark_css, "color: gold").?;
+    const night_pos = std.mem.indexOf(u8, dark_css, "background: black").?;
+    const aard_night_pos = std.mem.indexOf(u8, dark_css, "orangered").?;
+    try std.testing.expect(default_pos < dark_pos);
+    try std.testing.expect(midnight_pos < dark_pos);
+    try std.testing.expect(default_pos < night_pos);
+    try std.testing.expect(midnight_pos < aard_night_pos);
 }
