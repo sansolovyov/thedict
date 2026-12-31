@@ -1,6 +1,6 @@
-# thedict
+# the dïct
 
-Крос-платформенний офлайн-словник із підтримкою багатьох словників (заміна macOS `Dictionary.app` для iOS / Android / macOS).
+Крос-платформенний офлайн-словник із підтримкою багатьох словників (`thedict` — заміна macOS `Dictionary.app` для iOS / Android / macOS).
 
 ## Архітектура
 

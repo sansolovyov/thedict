@@ -30,6 +30,21 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/TheDict"
 chmod +x "$APP_BUNDLE/Contents/MacOS/TheDict"
 
+ICON_SRC="$APPLE_DIR/Resources/AppIcon.png"
+if [[ -f "$ICON_SRC" ]] && command -v sips >/dev/null 2>&1 && command -v iconutil >/dev/null 2>&1; then
+    echo "==> Generating AppIcon.icns from $ICON_SRC..."
+    ICONSET_DIR="$BUILD_DIR/AppIcon.iconset"
+    rm -rf "$ICONSET_DIR"
+    mkdir -p "$ICONSET_DIR"
+    for size in 16 32 128 256 512; do
+        sips -z "$size" "$size" "$ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
+        size2x=$((size * 2))
+        sips -z "$size2x" "$size2x" "$ICON_SRC" --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
+    done
+    iconutil -c icns "$ICONSET_DIR" -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
+    rm -rf "$ICONSET_DIR"
+fi
+
 cat <<'EOF' > "$APP_BUNDLE/Contents/Info.plist"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -41,6 +56,8 @@ cat <<'EOF' > "$APP_BUNDLE/Contents/Info.plist"
     <string>TheDict</string>
     <key>CFBundleExecutable</key>
     <string>TheDict</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>org.thedict.TheDict</string>
     <key>CFBundleInfoDictionaryVersion</key>

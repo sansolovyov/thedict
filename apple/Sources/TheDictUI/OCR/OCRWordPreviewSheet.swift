@@ -73,10 +73,10 @@ struct OCRWordPreviewSheet: View {
                     if let lemmaBadge = lemmaBadgeText {
                         Text(lemmaBadge)
                             .font(.caption.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(TheDictBrand.accent)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                            .background(TheDictBrand.accent.opacity(0.14), in: Capsule())
                             .lineLimit(1)
                     }
                 }
@@ -107,8 +107,8 @@ struct OCRWordPreviewSheet: View {
                     .font(.caption.weight(.semibold))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 6)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
+                    .background(TheDictBrand.accent.opacity(0.14), in: Capsule())
+                    .foregroundStyle(TheDictBrand.accent)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Open in Dictionary")

@@ -331,7 +331,7 @@ public struct DictionaryRootView: View {
                 } label: {
                     Image(systemName: isBookmarked ? "bookmark.fill" : "bookmark")
                         .font(.system(size: 17))
-                        .foregroundStyle(isBookmarked ? .orange : .primary)
+                        .foregroundStyle(isBookmarked ? TheDictBrand.accent : .primary)
                         .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
@@ -460,7 +460,7 @@ public struct DictionaryRootView: View {
                   ? "line.3.horizontal.decrease.circle"
                   : "line.3.horizontal.decrease.circle.fill")
                 .font(.system(size: 16))
-                .foregroundStyle(store.selectedScope.isAll ? Color.secondary : Color.accentColor)
+                .foregroundStyle(store.selectedScope.isAll ? Color.secondary : TheDictBrand.accent)
                 .frame(width: 24, height: 24)
                 .contentShape(Rectangle())
         }
@@ -511,8 +511,8 @@ public struct DictionaryRootView: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 4)
-                .background(Color.accentColor.opacity(0.14), in: Capsule())
-                .foregroundStyle(Color.accentColor)
+                .background(TheDictBrand.accent.opacity(0.14), in: Capsule())
+                .foregroundStyle(TheDictBrand.accent)
 
                 Spacer(minLength: 0)
             }
@@ -602,7 +602,7 @@ public struct DictionaryRootView: View {
                             .font(.system(size: 13, weight: .medium))
                             .lineLimit(1)
                     }
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(TheDictBrand.accent)
                 }
                 .buttonStyle(.plain)
                 .accessibilityIdentifier("clipboard-banner-lookup")
@@ -623,7 +623,7 @@ public struct DictionaryRootView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 7)
-            .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(TheDictBrand.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
         }
@@ -723,7 +723,7 @@ public struct DictionaryRootView: View {
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
                                             .background(
-                                                (isActive ? Color.accentColor : Color.secondary).opacity(0.16),
+                                                (isActive ? TheDictBrand.accent : Color.secondary).opacity(0.16),
                                                 in: Capsule()
                                             )
                                     }
@@ -732,11 +732,11 @@ public struct DictionaryRootView: View {
                                 .padding(.vertical, 5)
                                 .background(
                                     isActive
-                                        ? AnyShapeStyle(Color.accentColor.opacity(0.16))
+                                        ? AnyShapeStyle(TheDictBrand.accent.opacity(0.16))
                                         : AnyShapeStyle(.quaternary.opacity(0.6)),
                                     in: Capsule()
                                 )
-                                .foregroundStyle(isActive ? Color.accentColor : Color.secondary)
+                                .foregroundStyle(isActive ? TheDictBrand.accent : Color.secondary)
                                 .opacity(isCollapsed && !isActive ? 0.65 : 1.0)
                             }
                             .buttonStyle(.plain)
@@ -906,10 +906,10 @@ public struct DictionaryRootView: View {
                                     if let lemmaFor = hit.lemmaFor, !lemmaFor.isEmpty {
                                         Text("← \(lemmaFor)")
                                             .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(Color.accentColor)
+                                            .foregroundStyle(TheDictBrand.accent)
                                             .padding(.horizontal, 6)
                                             .padding(.vertical, 2)
-                                            .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                            .background(TheDictBrand.accent.opacity(0.12), in: Capsule())
                                             .lineLimit(1)
                                     }
                                     Spacer(minLength: 4)
@@ -957,10 +957,10 @@ public struct DictionaryRootView: View {
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "doc.text.magnifyingglass")
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(TheDictBrand.accent)
                                 Text("Search inside definitions for “\(trimmedQuery)”")
                                     .font(.system(size: 14, weight: .medium))
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(TheDictBrand.accent)
                                 Spacer()
                             }
                             .padding(.vertical, 4)
@@ -994,7 +994,7 @@ public struct DictionaryRootView: View {
                         var markAttr = AttributedString(highlighted)
                         markAttr.font = .system(size: 14, weight: .semibold)
                         markAttr.foregroundColor = .primary
-                        markAttr.backgroundColor = Color.accentColor.opacity(0.16)
+                        markAttr.backgroundColor = TheDictBrand.accent.opacity(0.16)
                         result.append(markAttr)
                     }
                     remaining = afterOpen[closeRange.upperBound...]
@@ -1112,8 +1112,8 @@ public struct DictionaryRootView: View {
                 VStack(spacing: 8) {
                     Image(systemName: "books.vertical")
                         .font(.system(size: 40))
-                        .foregroundStyle(Color.accentColor)
-                    Text("Welcome to TheDict")
+                        .foregroundStyle(TheDictBrand.accent)
+                    Text("Welcome to \(TheDictBrand.wordmark)")
                         .font(.title3.weight(.semibold))
                     Text("Download an open dictionary to start looking up words offline, or import your own files.")
                         .font(.subheadline)
@@ -1128,15 +1128,15 @@ public struct DictionaryRootView: View {
                     HStack(alignment: .top, spacing: 12) {
                         Image(systemName: "book.closed.fill")
                             .font(.system(size: 26))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(TheDictBrand.accent)
                             .frame(width: 42, height: 42)
-                            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(TheDictBrand.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
                         VStack(alignment: .leading, spacing: 4) {
                             HStack(spacing: 6) {
                                 Text("Recommended Starter")
                                     .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(TheDictBrand.accent)
                                     .textCase(.uppercase)
                             }
                             Text(webster.title)
@@ -1333,7 +1333,7 @@ private struct DictionariesManagerView: View {
                                         HStack(spacing: 10) {
                                             Image(systemName: group.resolvedIcon)
                                                 .font(.system(size: 16))
-                                                .foregroundStyle(Color.accentColor)
+                                                .foregroundStyle(TheDictBrand.accent)
                                                 .frame(width: 24)
                                             VStack(alignment: .leading, spacing: 2) {
                                                 Text(group.name)
@@ -1431,6 +1431,32 @@ private struct DictionariesManagerView: View {
                             Text(store.clipboardAutoLookupMode.summary)
                         }
                         #endif
+
+                        Section {
+                            HStack(spacing: 12) {
+                                Text("ї")
+                                    .font(.system(size: 26, weight: .regular, design: .serif))
+                                    .foregroundStyle(TheDictBrand.accent)
+                                    .frame(width: 36, height: 36)
+                                    .background(TheDictBrand.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(TheDictBrand.wordmark)
+                                        .font(.system(.headline, design: .serif))
+                                    Text("Offline multi-dictionary library")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer(minLength: 0)
+                                if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+                                    Text("v\(version)")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        } header: {
+                            Text("About")
+                        }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -1543,8 +1569,8 @@ private struct DictionariesManagerView: View {
                                     .font(.caption2.weight(.medium))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 2)
-                                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                    .foregroundStyle(Color.accentColor)
+                                    .background(TheDictBrand.accent.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(TheDictBrand.accent)
                             }
                         }
                     }
@@ -1585,7 +1611,7 @@ private struct DictionariesManagerView: View {
                     } label: {
                         Text(voicePreferenceLabel(for: dict))
                             .font(.caption.weight(.medium))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(TheDictBrand.accent)
                     }
                 }
             }
@@ -1664,7 +1690,7 @@ private struct DictionaryVoicePickerSheet: View {
                             Spacer()
                             if case .auto = pronunciation.preference(for: dictId) {
                                 Image(systemName: "checkmark")
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(TheDictBrand.accent)
                             }
                         }
                     }
@@ -1678,7 +1704,7 @@ private struct DictionaryVoicePickerSheet: View {
                             Spacer()
                             if pronunciation.preference(for: dictId).isDisabled {
                                 Image(systemName: "checkmark")
-                                    .foregroundStyle(Color.accentColor)
+                                    .foregroundStyle(TheDictBrand.accent)
                             }
                         }
                     }
@@ -1709,7 +1735,7 @@ private struct DictionaryVoicePickerSheet: View {
                                     .foregroundStyle(.secondary)
                                 if currentCode?.caseInsensitiveCompare(opt.code) == .orderedSame {
                                     Image(systemName: "checkmark")
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(TheDictBrand.accent)
                                 }
                             }
                         }
@@ -1782,10 +1808,10 @@ private struct GroupEditorSheet: View {
                                         .font(.system(size: 16))
                                         .frame(width: 34, height: 34)
                                         .background(
-                                            isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.1),
+                                            isSelected ? TheDictBrand.accent.opacity(0.18) : Color.secondary.opacity(0.1),
                                             in: RoundedRectangle(cornerRadius: 8, style: .continuous)
                                         )
-                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                        .foregroundStyle(isSelected ? TheDictBrand.accent : Color.secondary)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -1806,7 +1832,7 @@ private struct GroupEditorSheet: View {
                         } label: {
                             HStack(spacing: 10) {
                                 Image(systemName: isIncluded ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(isIncluded ? Color.accentColor : Color.secondary)
+                                    .foregroundStyle(isIncluded ? TheDictBrand.accent : Color.secondary)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(dict.title)
                                         .foregroundStyle(.primary)
@@ -1907,8 +1933,8 @@ private struct BookmarksHistoryView: View {
                                                 .font(.caption2.weight(.medium))
                                                 .padding(.horizontal, 6)
                                                 .padding(.vertical, 2)
-                                                .background(Color.accentColor.opacity(0.14), in: Capsule())
-                                                .foregroundStyle(Color.accentColor)
+                                                .background(TheDictBrand.accent.opacity(0.14), in: Capsule())
+                                                .foregroundStyle(TheDictBrand.accent)
                                         }
                                         Spacer(minLength: 4)
                                     }
@@ -1938,7 +1964,7 @@ private struct BookmarksHistoryView: View {
                                 Button("Edit") {
                                     editingBookmark = bm
                                 }
-                                .tint(.accentColor)
+                                .tint(TheDictBrand.accent)
                             }
                             .contextMenu {
                                 Button {
@@ -2002,10 +2028,10 @@ private struct BookmarksHistoryView: View {
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(
-                    isSelected ? AnyShapeStyle(Color.accentColor.opacity(0.16)) : AnyShapeStyle(.quaternary.opacity(0.6)),
+                    isSelected ? AnyShapeStyle(TheDictBrand.accent.opacity(0.16)) : AnyShapeStyle(.quaternary.opacity(0.6)),
                     in: Capsule()
                 )
-                .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                .foregroundStyle(isSelected ? TheDictBrand.accent : Color.secondary)
         }
         .buttonStyle(.plain)
     }

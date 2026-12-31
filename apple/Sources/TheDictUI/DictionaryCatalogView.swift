@@ -129,7 +129,7 @@ public struct DictionaryCatalogView: View {
                                 HStack {
                                     Text("Show \(hiddenSmallCount) smaller dictionaries (< 5k entries)")
                                         .font(.caption.weight(.medium))
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(TheDictBrand.accent)
                                     Spacer()
                                 }
                             }
@@ -160,7 +160,7 @@ public struct DictionaryCatalogView: View {
                         showCustomURLSheet = true
                     } label: {
                         Label("Download from Custom URL…", systemImage: "link.badge.plus")
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(TheDictBrand.accent)
                     }
                     .accessibilityIdentifier("download-url-footer-button")
                 } footer: {
@@ -384,8 +384,8 @@ private struct CatalogItemRow: View {
                     .font(.subheadline.weight(.semibold))
                     .padding(.horizontal, 14)
                     .padding(.vertical, 6)
-                    .background(Color.accentColor.opacity(0.14), in: Capsule())
-                    .foregroundStyle(Color.accentColor)
+                    .background(TheDictBrand.accent.opacity(0.14), in: Capsule())
+                    .foregroundStyle(TheDictBrand.accent)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Get \(item.title)")
@@ -404,11 +404,11 @@ struct DownloadProgressBar: View {
         VStack(alignment: .leading, spacing: 4) {
             if let progress = download.phase.progress {
                 ProgressView(value: progress)
-                    .tint(Color.accentColor)
+                    .tint(TheDictBrand.accent)
             } else {
                 ProgressView()
                     .progressViewStyle(.linear)
-                    .tint(Color.accentColor)
+                    .tint(TheDictBrand.accent)
             }
             HStack {
                 Text(download.phase.statusText)

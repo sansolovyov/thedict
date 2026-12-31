@@ -206,7 +206,7 @@ public struct ClipboardOnboardingSheet: View {
 
                 Section {
                     VStack(alignment: .leading, spacing: 12) {
-                        Text("If iOS shows “Allow Paste from Other Apps” when returning to TheDict, you can turn off that popup once in Settings:")
+                        Text("If iOS shows “Allow Paste from Other Apps” when returning to \(TheDictBrand.wordmark), you can turn off that popup once in Settings:")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
 
@@ -264,8 +264,8 @@ public struct ClipboardOnboardingSheet: View {
             Text(number)
                 .font(.caption.weight(.bold))
                 .frame(width: 22, height: 22)
-                .background(Color.accentColor.opacity(0.16), in: Circle())
-                .foregroundStyle(Color.accentColor)
+                .background(TheDictBrand.accent.opacity(0.16), in: Circle())
+                .foregroundStyle(TheDictBrand.accent)
             Text(text)
                 .font(.subheadline)
         }

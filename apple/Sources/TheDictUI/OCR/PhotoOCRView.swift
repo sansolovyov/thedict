@@ -132,7 +132,7 @@ struct PhotoOCRView: View {
             } label: {
                 Image(systemName: showWordBoxes ? "viewfinder.circle.fill" : "viewfinder.circle")
                     .font(.system(size: 20))
-                    .foregroundStyle(showWordBoxes ? Color.accentColor : .secondary)
+                    .foregroundStyle(showWordBoxes ? TheDictBrand.accent : .secondary)
                     .frame(width: 30, height: 30)
             }
             .buttonStyle(.plain)
@@ -239,15 +239,15 @@ struct PhotoOCRView: View {
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                                     .fill(
                                         isSelected
-                                            ? Color.accentColor.opacity(0.32)
+                                            ? TheDictBrand.accent.opacity(0.32)
                                             : (showWordBoxes ? Color.yellow.opacity(0.18) : Color.clear)
                                     )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 4, style: .continuous)
                                             .strokeBorder(
                                                 isSelected
-                                                    ? Color.accentColor
-                                                    : (showWordBoxes ? Color.accentColor.opacity(0.45) : Color.clear),
+                                                    ? TheDictBrand.accent
+                                                    : (showWordBoxes ? TheDictBrand.accent.opacity(0.45) : Color.clear),
                                                 lineWidth: isSelected ? 2 : 1
                                             )
                                     )

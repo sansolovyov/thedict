@@ -61,6 +61,7 @@ public struct TheDictSampleAppView: View {
                 ProgressView()
             }
         }
+        .tint(TheDictBrand.accent)
         .onOpenURL { url in
             #if os(iOS)
             selectedTab = .dictionary

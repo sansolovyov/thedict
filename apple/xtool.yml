@@ -1,6 +1,7 @@
 version: 1
 bundleID: org.thedict.TheDict
 product: TheDictApp
+iconPath: Resources/AppIcon.png
 infoPath: Info.plist
 extensions:
   - product: TheDictShareExtension
