@@ -49,6 +49,50 @@ struct TheDictMacApp: App {
         #if os(macOS)
         .defaultSize(width: 980, height: 680)
         .handlesExternalEvents(matching: Set(arrayLiteral: "*"))
+        .commands {
+            CommandMenu("Dictionaries") {
+                Button("Browse Dictionary Catalog…") {
+                    DeepLinkRouter.shared.enqueueCommand(.browseCatalog)
+                }
+                .keyboardShortcut("d", modifiers: [.command, .shift])
+
+                Button("Manage Dictionaries…") {
+                    DeepLinkRouter.shared.enqueueCommand(.manageDictionaries)
+                }
+                .keyboardShortcut(",", modifiers: .command)
+
+                Divider()
+
+                Button("Download from URL…") {
+                    DeepLinkRouter.shared.enqueueCommand(.downloadFromURL)
+                }
+                .keyboardShortcut("u", modifiers: [.command, .shift])
+
+                Button("Import Dictionary File…") {
+                    DeepLinkRouter.shared.enqueueCommand(.importFile)
+                }
+                .keyboardShortcut("i", modifiers: .command)
+
+                Divider()
+
+                Button("Bookmarks") {
+                    DeepLinkRouter.shared.enqueueCommand(.showBookmarks)
+                }
+                .keyboardShortcut("b", modifiers: .command)
+            }
+
+            CommandGroup(after: .textEditing) {
+                Button("Find Word") {
+                    DeepLinkRouter.shared.enqueueCommand(.focusSearch)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+
+                Button("Focus Search Bar") {
+                    DeepLinkRouter.shared.enqueueCommand(.focusSearch)
+                }
+                .keyboardShortcut("l", modifiers: .command)
+            }
+        }
         #endif
     }
 }

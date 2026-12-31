@@ -1,5 +1,8 @@
 import SwiftUI
 import TheDictCore
+#if os(macOS)
+import AppKit
+#endif
 
 public struct DictionaryCatalogView: View {
     @Bindable var store: DictionaryStore
@@ -164,6 +167,7 @@ public struct DictionaryCatalogView: View {
                     Text("Supports direct links to .slob, .mdx, .ifo, .dsl, .dsl.dz, .thedict, or .zip dictionary archives.")
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .accessibilityIdentifier("catalog-sheet")
             .navigationTitle("Dictionary Catalog")
@@ -171,6 +175,22 @@ public struct DictionaryCatalogView: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
+                #if os(macOS)
+                ToolbarItem(placement: .automatic) {
+                    Button {
+                        showCustomURLSheet = true
+                    } label: {
+                        Label("From URL…", systemImage: "link.badge.plus")
+                    }
+                    .help("Download dictionary from a custom URL")
+                    .accessibilityLabel("Download from URL")
+                    .accessibilityIdentifier("download-url-button")
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+                #else
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
@@ -183,6 +203,7 @@ public struct DictionaryCatalogView: View {
                     .accessibilityLabel("Download from URL")
                     .accessibilityIdentifier("download-url-button")
                 }
+                #endif
             }
             .task {
                 await loadFreeDict(forceRefresh: false)
@@ -194,6 +215,9 @@ public struct DictionaryCatalogView: View {
                 CustomURLDownloadSheet(store: store)
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 540, idealWidth: 620, minHeight: 540, idealHeight: 640)
+        #endif
     }
 
     private var catalogSearchBar: some View {
@@ -222,7 +246,15 @@ public struct DictionaryCatalogView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
+        #if os(macOS)
+        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+        )
+        #else
         .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        #endif
         .padding(.horizontal, 16)
         .padding(.top, 6)
         .padding(.bottom, 8)
@@ -456,6 +488,9 @@ public struct CustomURLDownloadSheet: View {
                 }
             }
             .navigationTitle("Download from URL")
+            #if os(macOS)
+            .formStyle(.grouped)
+            #endif
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
@@ -473,5 +508,8 @@ public struct CustomURLDownloadSheet: View {
                 }
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 440, idealWidth: 480, minHeight: 220, idealHeight: 250)
+        #endif
     }
 }

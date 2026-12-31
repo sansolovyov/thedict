@@ -1,6 +1,9 @@
 import SwiftUI
 import UniformTypeIdentifiers
 import TheDictCore
+#if os(macOS)
+import AppKit
+#endif
 
 /// Main dictionary experience combining Redict's instant search + preview list
 /// with macOS Dictionary.app's multi-dictionary switching and article browsing.
@@ -19,7 +22,7 @@ public struct DictionaryRootView: View {
     @State private var lastPasteboardChangeCount: Int = -1
     @State private var showImporter = false
     @State private var importMode: ImportPickerMode = .file
-    @State private var pendingImportMode: ImportPickerMode?
+    @State private var pendingPostManagerAction: PostManagerAction?
     @State private var activeSectionDictId: String?
     @State private var scrollRequest: ArticleScrollRequest?
     @State private var speakMenuRequest: PronunciationSpeakRequest?
@@ -36,6 +39,14 @@ public struct DictionaryRootView: View {
             case .folder: return [.folder]
             }
         }
+    }
+
+    private enum PostManagerAction {
+        case importFile
+        case importFolder
+        case browseCatalog
+        case downloadURL
+        case clipboardGuide
     }
 
     public init(store: DictionaryStore, router: DeepLinkRouter = .shared) {
@@ -73,12 +84,16 @@ public struct DictionaryRootView: View {
                 store.systemColorScheme = colorScheme
                 await store.loadInitialState()
                 await drainPendingDeepLink()
+                drainPendingCommand()
                 #if os(iOS)
                 checkClipboardOnForeground()
                 #endif
             }
             .onChange(of: router.pendingRequest) { _, _ in
                 Task { await drainPendingDeepLink() }
+            }
+            .onChange(of: router.pendingCommand) { _, _ in
+                drainPendingCommand()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 #if os(iOS)
@@ -91,39 +106,44 @@ public struct DictionaryRootView: View {
                 Task { await store.updateSystemColorScheme(newScheme) }
             }
             .sheet(isPresented: $showDictionariesSheet, onDismiss: {
-                if let mode = pendingImportMode {
-                    pendingImportMode = nil
-                    importMode = mode
+                guard let action = pendingPostManagerAction else { return }
+                pendingPostManagerAction = nil
+                switch action {
+                case .importFile:
+                    importMode = .file
                     showImporter = true
+                case .importFolder:
+                    importMode = .folder
+                    showImporter = true
+                case .browseCatalog:
+                    showCatalogSheet = true
+                case .downloadURL:
+                    showCustomURLSheet = true
+                case .clipboardGuide:
+                    showClipboardOnboarding = true
                 }
             }) {
                 DictionariesManagerView(
                     store: store,
                     onRequestBrowseCatalog: {
+                        pendingPostManagerAction = .browseCatalog
                         showDictionariesSheet = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                            showCatalogSheet = true
-                        }
                     },
                     onRequestDownloadURL: {
+                        pendingPostManagerAction = .downloadURL
                         showDictionariesSheet = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                            showCustomURLSheet = true
-                        }
                     },
                     onRequestImportFile: {
-                        pendingImportMode = .file
+                        pendingPostManagerAction = .importFile
                         showDictionariesSheet = false
                     },
                     onRequestImportFolder: {
-                        pendingImportMode = .folder
+                        pendingPostManagerAction = .importFolder
                         showDictionariesSheet = false
                     },
                     onRequestClipboardGuide: {
+                        pendingPostManagerAction = .clipboardGuide
                         showDictionariesSheet = false
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                            showClipboardOnboarding = true
-                        }
                     }
                 )
             }
@@ -230,6 +250,7 @@ public struct DictionaryRootView: View {
                         .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
+                .help("Back")
                 .accessibilityLabel("Back")
                 .accessibilityIdentifier("back-button")
             }
@@ -293,7 +314,15 @@ public struct DictionaryRootView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 9)
+            #if os(macOS)
+            .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+            )
+            #else
             .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            #endif
 
             if let lookup = store.currentLookup, lookup.found {
                 let isBookmarked = lookup.entries.first?.bookmarked ?? false
@@ -306,6 +335,7 @@ public struct DictionaryRootView: View {
                         .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
+                .help(isBookmarked ? "Remove Bookmark" : "Add Bookmark")
                 .accessibilityLabel(isBookmarked ? "Remove Bookmark" : "Add Bookmark")
                 .accessibilityIdentifier("bookmark-toggle-button")
 
@@ -317,6 +347,7 @@ public struct DictionaryRootView: View {
                         .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
+                .help("Appearance")
                 .accessibilityLabel("Appearance")
                 .accessibilityIdentifier("appearance-button")
                 .popover(isPresented: $showAppearancePopover) {
@@ -326,6 +357,20 @@ public struct DictionaryRootView: View {
                         .presentationCompactAdaptation(.popover)
                 }
             } else {
+                #if os(macOS)
+                Button {
+                    showCatalogSheet = true
+                } label: {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.system(size: 17))
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .help("Dictionary Catalog")
+                .accessibilityLabel("Dictionary Catalog")
+                .accessibilityIdentifier("header-catalog-button")
+                #endif
+
                 Button {
                     showBookmarksSheet = true
                 } label: {
@@ -334,6 +379,7 @@ public struct DictionaryRootView: View {
                         .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
+                .help("Bookmarks")
                 .accessibilityLabel("Bookmarks")
                 .accessibilityIdentifier("bookmarks-button")
 
@@ -345,6 +391,7 @@ public struct DictionaryRootView: View {
                         .frame(width: 32, height: 32)
                 }
                 .buttonStyle(.plain)
+                .help("Dictionaries")
                 .accessibilityLabel("Dictionaries")
                 .accessibilityIdentifier("dictionaries-button")
             }
@@ -486,6 +533,57 @@ public struct DictionaryRootView: View {
         }
     }
 
+    private func drainPendingCommand() {
+        guard let command = router.consumePendingCommand() else { return }
+        switch command.action {
+        case .browseCatalog:
+            if showDictionariesSheet {
+                pendingPostManagerAction = .browseCatalog
+                showDictionariesSheet = false
+            } else {
+                showBookmarksSheet = false
+                showCustomURLSheet = false
+                showCatalogSheet = true
+            }
+        case .manageDictionaries:
+            showCatalogSheet = false
+            showBookmarksSheet = false
+            showCustomURLSheet = false
+            showDictionariesSheet = true
+        case .downloadFromURL:
+            if showDictionariesSheet {
+                pendingPostManagerAction = .downloadURL
+                showDictionariesSheet = false
+            } else {
+                showCatalogSheet = false
+                showBookmarksSheet = false
+                showCustomURLSheet = true
+            }
+        case .importFile:
+            if showDictionariesSheet {
+                pendingPostManagerAction = .importFile
+                showDictionariesSheet = false
+            } else {
+                showCatalogSheet = false
+                showBookmarksSheet = false
+                showCustomURLSheet = false
+                importMode = .file
+                showImporter = true
+            }
+        case .showBookmarks:
+            showDictionariesSheet = false
+            showCatalogSheet = false
+            showCustomURLSheet = false
+            showBookmarksSheet = true
+        case .focusSearch:
+            showDictionariesSheet = false
+            showCatalogSheet = false
+            showBookmarksSheet = false
+            showCustomURLSheet = false
+            searchFocused = true
+        }
+    }
+
     #if os(iOS)
     @ViewBuilder
     private var clipboardLookupBanner: some View {
@@ -578,6 +676,7 @@ public struct DictionaryRootView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
             .padding(.horizontal, 14)
             .padding(.bottom, 8)
             .accessibilityIdentifier("search-mode-picker")
@@ -982,6 +1081,7 @@ public struct DictionaryRootView: View {
                             }
                         }
                         .pickerStyle(.segmented)
+                        .labelsHidden()
                         .frame(maxWidth: 180)
                         .accessibilityIdentifier("history-sort-picker")
 
@@ -1148,6 +1248,7 @@ public struct DictionaryRootView: View {
                 }
             }
             .pickerStyle(.segmented)
+            .labelsHidden()
 
             HStack {
                 Text("Text Size")
@@ -1331,48 +1432,43 @@ private struct DictionariesManagerView: View {
                         }
                         #endif
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
             .navigationTitle("Dictionaries")
             .toolbar {
+                #if os(macOS)
+                ToolbarItem(placement: .automatic) {
+                    Button {
+                        onRequestBrowseCatalog()
+                    } label: {
+                        Label("Browse Catalog…", systemImage: "square.grid.2x2")
+                    }
+                    .accessibilityIdentifier("manager-toolbar-catalog-button")
+                }
+                ToolbarItem(placement: .automatic) {
+                    Menu {
+                        addMenuContent
+                    } label: {
+                        Label("Add", systemImage: "plus")
+                    }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                        .keyboardShortcut(.cancelAction)
+                }
+                #else
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Done") { dismiss() }
                 }
                 ToolbarItem(placement: .primaryAction) {
                     Menu {
-                        Button {
-                            onRequestBrowseCatalog()
-                        } label: {
-                            Label("Browse Catalog…", systemImage: "square.grid.2x2")
-                        }
-                        Button {
-                            onRequestDownloadURL()
-                        } label: {
-                            Label("Download from URL…", systemImage: "link.badge.plus")
-                        }
-                        Divider()
-                        Button {
-                            onRequestImportFile()
-                        } label: {
-                            Label("Import File…", systemImage: "doc.badge.plus")
-                        }
-                        Button {
-                            onRequestImportFolder()
-                        } label: {
-                            Label("Import Folder…", systemImage: "folder.badge.plus")
-                        }
-                        if !store.dictionaries.isEmpty {
-                            Divider()
-                            Button {
-                                editingGroup = .create
-                            } label: {
-                                Label("New Group…", systemImage: "rectangle.stack.badge.plus")
-                            }
-                        }
+                        addMenuContent
                     } label: {
                         Label("Add", systemImage: "plus")
                     }
                 }
+                #endif
             }
             .sheet(item: $editingGroup) { target in
                 GroupEditorSheet(
@@ -1382,6 +1478,42 @@ private struct DictionariesManagerView: View {
                         return nil
                     }()
                 )
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 520, idealWidth: 580, minHeight: 480, idealHeight: 580)
+        #endif
+    }
+
+    @ViewBuilder
+    private var addMenuContent: some View {
+        Button {
+            onRequestBrowseCatalog()
+        } label: {
+            Label("Browse Catalog…", systemImage: "square.grid.2x2")
+        }
+        Button {
+            onRequestDownloadURL()
+        } label: {
+            Label("Download from URL…", systemImage: "link.badge.plus")
+        }
+        Divider()
+        Button {
+            onRequestImportFile()
+        } label: {
+            Label("Import File…", systemImage: "doc.badge.plus")
+        }
+        Button {
+            onRequestImportFolder()
+        } label: {
+            Label("Import Folder…", systemImage: "folder.badge.plus")
+        }
+        if !store.dictionaries.isEmpty {
+            Divider()
+            Button {
+                editingGroup = .create
+            } label: {
+                Label("New Group…", systemImage: "rectangle.stack.badge.plus")
             }
         }
     }
@@ -1584,6 +1716,7 @@ private struct DictionaryVoicePickerSheet: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .navigationTitle("Pronunciation Voice")
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1591,6 +1724,9 @@ private struct DictionaryVoicePickerSheet: View {
                 }
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 420, idealWidth: 480, minHeight: 420, idealHeight: 520)
+        #endif
     }
 }
 
@@ -1705,6 +1841,9 @@ private struct GroupEditorSheet: View {
                     }
                 }
             }
+            #if os(macOS)
+            .formStyle(.grouped)
+            #endif
             .navigationTitle(existingGroup == nil ? "New Group" : "Edit Group")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -1730,6 +1869,9 @@ private struct GroupEditorSheet: View {
                 }
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 440, idealWidth: 500, minHeight: 420, idealHeight: 500)
+        #endif
     }
 }
 
@@ -1813,6 +1955,7 @@ private struct BookmarksHistoryView: View {
                         }
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
             .navigationTitle("Bookmarks")
             .toolbar {
@@ -1824,6 +1967,9 @@ private struct BookmarksHistoryView: View {
                 BookmarkEditorSheet(store: store, bookmark: bm)
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 480, idealWidth: 540, minHeight: 460, idealHeight: 560)
+        #endif
     }
 
     private var collectionFilterBar: some View {
@@ -1919,6 +2065,9 @@ private struct BookmarkEditorSheet: View {
                         .accessibilityIdentifier("bookmark-note-field")
                 }
             }
+            #if os(macOS)
+            .formStyle(.grouped)
+            #endif
             .navigationTitle("Edit Bookmark")
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
@@ -1943,5 +2092,8 @@ private struct BookmarkEditorSheet: View {
                 }
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 420, idealWidth: 460, minHeight: 280, idealHeight: 320)
+        #endif
     }
 }

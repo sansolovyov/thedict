@@ -140,13 +140,34 @@ public struct DeepLinkRequest: Equatable, Sendable {
     }
 }
 
-/// Shared router bridging `.onOpenURL`, macOS Services, and cold-start launches into `DictionaryRootView`.
+/// Menu bar or keyboard-triggered UI command routed into `DictionaryRootView`.
+public enum AppCommandAction: Equatable, Sendable {
+    case browseCatalog
+    case manageDictionaries
+    case downloadFromURL
+    case importFile
+    case showBookmarks
+    case focusSearch
+}
+
+public struct AppCommandRequest: Equatable, Sendable {
+    public let id: UUID
+    public let action: AppCommandAction
+
+    public init(id: UUID = UUID(), action: AppCommandAction) {
+        self.id = id
+        self.action = action
+    }
+}
+
+/// Shared router bridging `.onOpenURL`, macOS Services, menu commands, and cold-start launches into `DictionaryRootView`.
 @MainActor
 @Observable
 public final class DeepLinkRouter {
     public static let shared = DeepLinkRouter()
 
     public private(set) var pendingRequest: DeepLinkRequest?
+    public private(set) var pendingCommand: AppCommandRequest?
 
     public init() {}
 
@@ -180,5 +201,15 @@ public final class DeepLinkRouter {
         guard let req = pendingRequest else { return nil }
         pendingRequest = nil
         return req
+    }
+
+    public func enqueueCommand(_ action: AppCommandAction) {
+        pendingCommand = AppCommandRequest(action: action)
+    }
+
+    public func consumePendingCommand() -> AppCommandRequest? {
+        guard let cmd = pendingCommand else { return nil }
+        pendingCommand = nil
+        return cmd
     }
 }
