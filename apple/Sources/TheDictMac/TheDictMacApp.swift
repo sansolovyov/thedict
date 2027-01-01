@@ -32,10 +32,11 @@ struct TheDictMacApp: App {
     #if os(macOS)
     @NSApplicationDelegateAdaptor(TheDictMacAppDelegate.self) private var appDelegate
     #endif
+    @State private var appModel = TheDictAppModel()
 
     var body: some Scene {
         WindowGroup("TheDict") {
-            TheDictSampleAppView(router: .shared)
+            TheDictSampleAppView(appModel: appModel, router: .shared)
                 .frame(minWidth: 720, minHeight: 480)
                 #if os(macOS)
                 .handlesExternalEvents(preferring: Set(arrayLiteral: "*"), allowing: Set(arrayLiteral: "*"))
@@ -59,7 +60,7 @@ struct TheDictMacApp: App {
                 Button("Manage Dictionaries…") {
                     DeepLinkRouter.shared.enqueueCommand(.manageDictionaries)
                 }
-                .keyboardShortcut(",", modifiers: .command)
+                .keyboardShortcut("m", modifiers: [.command, .shift])
 
                 Divider()
 
@@ -91,6 +92,31 @@ struct TheDictMacApp: App {
                     DeepLinkRouter.shared.enqueueCommand(.focusSearch)
                 }
                 .keyboardShortcut("l", modifiers: .command)
+            }
+        }
+        #endif
+
+        #if os(macOS)
+        Settings {
+            Group {
+                if let store = appModel.store {
+                    TheDictSettingsView(store: store)
+                } else if let initError = appModel.initError {
+                    ContentUnavailableView(
+                        "Failed to Open Library",
+                        systemImage: "exclamationmark.triangle",
+                        description: Text(initError)
+                    )
+                } else {
+                    ProgressView()
+                }
+            }
+            .tint(TheDictBrand.accent)
+            .task {
+                appModel.ensureLoaded()
+                if let store = appModel.store {
+                    await store.ensureInitialStateLoaded()
+                }
             }
         }
         #endif

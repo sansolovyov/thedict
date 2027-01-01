@@ -79,16 +79,17 @@ public final class CloudKitSyncTransport: NSObject, SyncTransport, CKSyncEngineD
 
     /// Runtime check that avoids touching `CKContainer` when iCloud entitlements or an account are absent.
     public func availabilityError() async -> String? {
-        // 1. `ubiquityIdentityToken` is nil when iCloud is signed out OR the app lacks iCloud entitlements.
+        // 1. Require an explicit container identifier (via init or Info.plist `TheDictCloudKitContainer`)
+        //    first so unsigned/ad-hoc/xtool dev builds without CloudKit entitlements report a clear
+        //    explanation and never crash inside `CKContainer.default()`.
+        guard let containerId = resolvedContainerIdentifier() else {
+            return "iCloud sync isn’t available in this unsigned build. Sign the app with an Apple Developer account and enable iCloud (CloudKit) capability."
+        }
+
+        // 2. `ubiquityIdentityToken` is nil when iCloud is signed out OR the app lacks iCloud entitlements.
         //    Unlike `CKContainer.default()`, it never throws an ObjC NSException.
         guard FileManager.default.ubiquityIdentityToken != nil else {
             return "iCloud unavailable (sign in to iCloud or enable iCloud capability)"
-        }
-
-        // 2. Require an explicit container identifier (via init or Info.plist `TheDictCloudKitContainer`)
-        //    so unsigned/xtool dev builds never crash inside `CKContainer.default()`.
-        guard let containerId = resolvedContainerIdentifier() else {
-            return "iCloud sync requires CloudKit container entitlement"
         }
 
         let container = CKContainer(identifier: containerId)

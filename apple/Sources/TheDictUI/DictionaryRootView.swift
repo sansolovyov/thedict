@@ -17,7 +17,11 @@ public struct DictionaryRootView: View {
     @State private var showCustomURLSheet = false
     @State private var showBookmarksSheet = false
     @State private var showAppearancePopover = false
+    #if os(iOS)
+    @State private var showSettingsSheet = false
     @State private var showClipboardOnboarding = false
+    @State private var pendingClipboardGuideFromSettings = false
+    #endif
     @State private var clipboardBannerWord: String?
     @State private var lastPasteboardChangeCount: Int = -1
     @State private var showImporter = false
@@ -46,7 +50,6 @@ public struct DictionaryRootView: View {
         case importFolder
         case browseCatalog
         case downloadURL
-        case clipboardGuide
     }
 
     public init(store: DictionaryStore, router: DeepLinkRouter = .shared) {
@@ -119,8 +122,6 @@ public struct DictionaryRootView: View {
                     showCatalogSheet = true
                 case .downloadURL:
                     showCustomURLSheet = true
-                case .clipboardGuide:
-                    showClipboardOnboarding = true
                 }
             }) {
                 DictionariesManagerView(
@@ -140,10 +141,6 @@ public struct DictionaryRootView: View {
                     onRequestImportFolder: {
                         pendingPostManagerAction = .importFolder
                         showDictionariesSheet = false
-                    },
-                    onRequestClipboardGuide: {
-                        pendingPostManagerAction = .clipboardGuide
-                        showDictionariesSheet = false
                     }
                 )
             }
@@ -154,6 +151,20 @@ public struct DictionaryRootView: View {
                 CustomURLDownloadSheet(store: store)
             }
             #if os(iOS)
+            .sheet(isPresented: $showSettingsSheet, onDismiss: {
+                if pendingClipboardGuideFromSettings {
+                    pendingClipboardGuideFromSettings = false
+                    showClipboardOnboarding = true
+                }
+            }) {
+                TheDictSettingsView(
+                    store: store,
+                    onRequestClipboardGuide: {
+                        pendingClipboardGuideFromSettings = true
+                        showSettingsSheet = false
+                    }
+                )
+            }
             .sheet(isPresented: $showClipboardOnboarding) {
                 ClipboardOnboardingSheet(store: store)
             }
@@ -394,6 +405,20 @@ public struct DictionaryRootView: View {
                 .help("Dictionaries")
                 .accessibilityLabel("Dictionaries")
                 .accessibilityIdentifier("dictionaries-button")
+
+                #if os(iOS)
+                Button {
+                    showSettingsSheet = true
+                } label: {
+                    Image(systemName: "gearshape")
+                        .font(.system(size: 17))
+                        .frame(width: 32, height: 32)
+                }
+                .buttonStyle(.plain)
+                .help("Settings")
+                .accessibilityLabel("Settings")
+                .accessibilityIdentifier("settings-button")
+                #endif
             }
         }
         .padding(.horizontal, 14)
@@ -1542,7 +1567,6 @@ private struct DictionariesManagerView: View {
     let onRequestDownloadURL: () -> Void
     let onRequestImportFile: () -> Void
     let onRequestImportFolder: () -> Void
-    let onRequestClipboardGuide: () -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var editingGroup: GroupEditorTarget?
 
@@ -1629,95 +1653,6 @@ private struct DictionariesManagerView: View {
                             }
                         } else {
                             dictionaryRows
-                        }
-
-                        Section {
-                            Picker("Provider", selection: Binding(
-                                get: { store.syncProvider },
-                                set: { newProvider in
-                                    Task { await store.configureSync(provider: newProvider) }
-                                }
-                            )) {
-                                ForEach(SyncProvider.allCases, id: \.self) { provider in
-                                    Text(provider.label).tag(provider)
-                                }
-                            }
-                            .accessibilityIdentifier("sync-provider-picker")
-
-                            HStack {
-                                Text(store.syncStatus.descriptionText)
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                if store.syncProvider != .off {
-                                    Button("Sync Now") {
-                                        Task { await store.syncNow() }
-                                    }
-                                    .font(.caption.weight(.medium))
-                                    .disabled(store.syncStatus == .syncing)
-                                }
-                            }
-                        } header: {
-                            Text("Sync")
-                        } footer: {
-                            Text("Syncs history, bookmarks, notes, and groups. Dictionary files remain stored locally.")
-                        }
-
-                        #if os(iOS)
-                        Section {
-                            Picker("On App Open", selection: Binding(
-                                get: { store.clipboardAutoLookupMode },
-                                set: { newMode in
-                                    let wasOff = store.clipboardAutoLookupMode == .off
-                                    store.clipboardAutoLookupMode = newMode
-                                    if wasOff && newMode != .off && !store.hasSeenClipboardOnboarding {
-                                        onRequestClipboardGuide()
-                                    }
-                                }
-                            )) {
-                                ForEach(ClipboardAutoLookupMode.allCases, id: \.self) { mode in
-                                    Text(mode.label).tag(mode)
-                                }
-                            }
-                            .accessibilityIdentifier("settings-clipboard-mode-picker")
-
-                            Button {
-                                onRequestClipboardGuide()
-                            } label: {
-                                Label("Remove iOS Paste Popup…", systemImage: "doc.on.clipboard")
-                            }
-                            .accessibilityIdentifier("paste-onboarding-button")
-                        } header: {
-                            Text("Clipboard & Quick Lookup")
-                        } footer: {
-                            Text(store.clipboardAutoLookupMode.summary)
-                        }
-                        #endif
-
-                        Section {
-                            HStack(spacing: 12) {
-                                Text("ї")
-                                    .font(.system(size: 26, weight: .regular, design: .serif))
-                                    .foregroundStyle(TheDictBrand.accent)
-                                    .frame(width: 36, height: 36)
-                                    .background(TheDictBrand.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(TheDictBrand.wordmark)
-                                        .font(.system(.headline, design: .serif))
-                                    Text("Offline multi-dictionary library")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer(minLength: 0)
-                                if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
-                                    Text("v\(version)")
-                                        .font(.caption.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        } header: {
-                            Text("About")
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

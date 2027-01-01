@@ -109,6 +109,7 @@ public final class DictionaryStore {
     private let userDefaults: UserDefaults
     private var searchTask: Task<Void, Never>?
     private var indexingTask: Task<Void, Never>?
+    private var hasLoadedInitialState = false
 
     private static let themePreferenceKey = "thedict.themePreference"
     private static let fontScaleKey = "thedict.fontScale"
@@ -164,7 +165,13 @@ public final class DictionaryStore {
         }
     }
 
+    public func ensureInitialStateLoaded() async {
+        guard !hasLoadedInitialState else { return }
+        await loadInitialState()
+    }
+
     public func loadInitialState() async {
+        hasLoadedInitialState = true
         do {
             dictionaries = try await library.listDictionaries()
             groups = try await library.listGroups()

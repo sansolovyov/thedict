@@ -621,20 +621,23 @@ tap_by_substr "$SNAP" '"Dictionary"' "Dictionary tab"
 SNAP="$(wait_for_text "search-field" 10 "switched back to Dictionary tab")"
 
 # ------------------------------------------------------------------------------
-# Flow 10: Dictionary management, Paste Onboarding sheet & zero crashes
+# Flow 10: Dictionary management, Settings / Paste Onboarding sheet & zero crashes
 # ------------------------------------------------------------------------------
-log "Flow 10: Dictionary management, Paste Onboarding sheet & crash check"
+log "Flow 10: Dictionary management, Settings / Paste Onboarding sheet & crash check"
 tap_by_substr "$SNAP" "dictionaries-button" "Dictionaries button"
 SNAP="$(wait_for_text "Alpha Lexicon" 10 "Dictionaries sheet opened")"
 assert_contains "$SNAP" "Beta Reference" "Beta Reference listed in Dictionaries sheet"
 assert_contains "$SNAP" "Dict + Theme" "Concise Styling picker label shown"
 assert_contains "$SNAP" "Full-text" "Full-text index badge shown in Dictionaries sheet"
 shot "13-dictionaries-sheet.png"
+tap_by_substr "$SNAP" '"Done"' "Close Dictionaries sheet"
+SNAP="$(wait_for_text "settings-button" 10 "returned to main view with Settings button")"
 
-# Scroll down to Clipboard & Quick Lookup section -> Paste Onboarding sheet
-sim swipe "200,700" "200,250" >/dev/null
-sim wait still 3 >/dev/null || true
-SNAP="$(wait_for_text "paste-onboarding-button" 10 "Remove iOS Paste Popup button visible after scroll")"
+# Open Settings sheet -> Clipboard & Quick Lookup -> Paste Onboarding sheet
+tap_by_substr "$SNAP" "settings-button" "Settings button"
+SNAP="$(wait_for_text "paste-onboarding-button" 10 "Settings sheet opened with Remove iOS Paste Popup button")"
+assert_contains "$SNAP" "sync-provider-picker" "Sync provider picker visible in Settings"
+assert_contains "$SNAP" "settings-clipboard-mode-picker" "Clipboard mode picker visible in Settings"
 
 # Open Paste Onboarding sheet and verify Settings button & instructions
 tap_by_substr "$SNAP" "paste-onboarding-button" "Remove iOS Paste Popup button"
