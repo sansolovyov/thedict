@@ -1541,6 +1541,62 @@ pub const Library = struct {
         return try out.toOwnedSlice();
     }
 
+    /// Deterministically select a random rich entry across dictionaries matching `dict_id_filter`
+    /// (`null`/empty = enabled dicts, `"group:<id>"`, or `"<dict_id>"`).
+    /// Returns JSON object or `"null"` if no matching dictionary has entries.
+    pub fn randomEntryJson(
+        self: *Library,
+        dict_id_filter: ?[]const u8,
+        seed: u64,
+    ) ![]u8 {
+        const scope = parseFilter(dict_id_filter);
+        const targets = try self.collectTargetDicts(scope);
+        defer self.allocator.free(targets);
+
+        var candidates: std.ArrayList(*OpenDict) = .empty;
+        defer candidates.deinit(self.allocator);
+
+        for (targets) |t| {
+            if (t.dict.record.entry_count > 0 and t.dict.reader != null) {
+                try candidates.append(self.allocator, t.dict);
+            }
+        }
+        if (candidates.items.len == 0) {
+            return try self.allocator.dupe(u8, "null");
+        }
+
+        const start_idx: usize = @intCast(dict_db.splitMix64(seed) % @as(u64, @intCast(candidates.items.len)));
+        const entry_seed = seed ^ 0x517cc1b727220a95;
+
+        for (0..candidates.items.len) |offset| {
+            const d = candidates.items[(start_idx + offset) % candidates.items.len];
+            const reader = &(d.reader orelse continue);
+            var hit = (try reader.randomEntry(entry_seed)) orelse continue;
+            defer hit.deinit(self.allocator);
+
+            var out: std.Io.Writer.Allocating = .init(self.allocator);
+            errdefer out.deinit();
+            const w = &out.writer;
+
+            try w.writeAll("{\"word\":");
+            try text.writeJsonString(w, hit.word);
+            try w.writeAll(",\"norm_key\":");
+            try text.writeJsonString(w, hit.norm_key);
+            try w.writeAll(",\"dict_id\":");
+            try text.writeJsonString(w, d.record.id);
+            try w.writeAll(",\"dict_title\":");
+            try text.writeJsonString(w, d.record.title);
+            try w.writeAll(",\"dict_short_title\":");
+            try text.writeJsonString(w, d.record.short_title);
+            try w.print(",\"article_id\":{d},\"snippet\":", .{hit.article_id});
+            try text.writeJsonString(w, hit.snippet);
+            try w.writeByte('}');
+            return try out.toOwnedSlice();
+        }
+
+        return try self.allocator.dupe(u8, "null");
+    }
+
     /// Build the `articles_fts` body index in-place for unindexed matching dictionaries
     /// (single `dict_id` if provided, or all enabled dictionaries if `null`).
     /// Reports aggregate progress across all target dictionaries via `progress_cb`.
@@ -4036,4 +4092,122 @@ test "Library exposes index_language, audio_urls, and pronunciations in lookup J
     try std.testing.expect(std.mem.indexOf(u8, lookup_json, "\"index_language\":\"English\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, lookup_json, "\"audio_urls\":[\"thedict-res://en-pron/audio/serendipity.mp3\"]") != null);
     try std.testing.expect(std.mem.indexOf(u8, lookup_json, "\"respelling\":\"sehr-uhn-DIP-ih-tee\"") != null);
+}
+
+test "Library randomEntryJson determinism, variety, empty library, and scope filtering" {
+    const gpa = std.testing.allocator;
+    const base_dir = "/tmp/thedict_lib_random_test";
+    const dict_a = base_dir ++ "/dict_a.thedict";
+    const dict_b = base_dir ++ "/dict_b.thedict";
+    defer {
+        fs_util.removeFile(gpa, dict_a);
+        fs_util.removeFile(gpa, dict_b);
+        fs_util.removeFile(gpa, base_dir ++ "/library.db");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-wal");
+        fs_util.removeFile(gpa, base_dir ++ "/library.db-shm");
+        fs_util.removeDir(gpa, base_dir ++ "/dicts");
+        fs_util.removeDir(gpa, base_dir ++ "/lemmas");
+        fs_util.removeDir(gpa, base_dir);
+    }
+
+    try fs_util.mkdirAll(gpa, base_dir);
+    const lib = try Library.open(gpa, base_dir);
+    defer lib.close();
+
+    // 1. Empty library -> "null"
+    {
+        const res = try lib.randomEntryJson(null, 12345);
+        defer gpa.free(res);
+        try std.testing.expectEqualStrings("null", res);
+    }
+
+    // Create two dictionaries
+    {
+        var w = try dict_db.Writer.create(gpa, dict_a);
+        defer w.deinit();
+        const a1 = try w.addArticle("<p>An atmospheric phenomenon of luminous bands in the polar sky.</p>", "aurora");
+        try w.addHeadword("aurora", a1, .primary);
+        const a2 = try w.addArticle("<p>A gentle, mild breeze blowing from the west in spring.</p>", "zephyr");
+        try w.addHeadword("zephyr", a2, .primary);
+        const a3 = try w.addArticle("<p>A deep, resonant, and harmonious sound echoing softly.</p>", "sonorous");
+        try w.addHeadword("sonorous", a3, .primary);
+        try w.finish("alpha", "Alpha Lexicon", "Alpha", "", "native");
+    }
+    {
+        var w = try dict_db.Writer.create(gpa, dict_b);
+        defer w.deinit();
+        const b1 = try w.addArticle("<p>A botanical term for a flowering plant native to alpine meadows.</p>", "edelweiss");
+        try w.addHeadword("edelweiss", b1, .primary);
+        const b2 = try w.addArticle("<p>A perennial herb with aromatic leaves used in culinary dishes.</p>", "tarragon");
+        try w.addHeadword("tarragon", b2, .primary);
+        try w.finish("beta", "Beta Botanical", "Beta", "", "native");
+    }
+
+    const att_a = try lib.attachDictJson(dict_a);
+    defer gpa.free(att_a);
+    const att_b = try lib.attachDictJson(dict_b);
+    defer gpa.free(att_b);
+
+    const RandomRow = struct {
+        word: []const u8,
+        norm_key: []const u8,
+        dict_id: []const u8,
+        dict_title: []const u8,
+        dict_short_title: []const u8,
+        article_id: i64,
+        snippet: []const u8,
+    };
+
+    // 2. Determinism for same seed
+    const r1 = try lib.randomEntryJson(null, 9999);
+    defer gpa.free(r1);
+    const r2 = try lib.randomEntryJson(null, 9999);
+    defer gpa.free(r2);
+    try std.testing.expectEqualStrings(r1, r2);
+
+    const parsed1 = try std.json.parseFromSlice(RandomRow, gpa, r1, .{});
+    defer parsed1.deinit();
+    try std.testing.expect(parsed1.value.word.len >= 3);
+    try std.testing.expect(parsed1.value.snippet.len >= 24);
+    try std.testing.expect(parsed1.value.dict_short_title.len > 0);
+
+    // 3. Different seeds produce different words
+    var seen_words = std.StringHashMap(void).init(gpa);
+    defer {
+        var it = seen_words.keyIterator();
+        while (it.next()) |k| gpa.free(k.*);
+        seen_words.deinit();
+    }
+    for (1..30) |s| {
+        const rj = try lib.randomEntryJson(null, @intCast(s));
+        defer gpa.free(rj);
+        const p = try std.json.parseFromSlice(RandomRow, gpa, rj, .{});
+        defer p.deinit();
+        if (!seen_words.contains(p.value.word)) {
+            try seen_words.put(try gpa.dupe(u8, p.value.word), {});
+        }
+    }
+    try std.testing.expect(seen_words.count() >= 3);
+
+    // 4. Single dictionary scope filter
+    for (1..10) |s| {
+        const rj = try lib.randomEntryJson("beta", @intCast(s));
+        defer gpa.free(rj);
+        const p = try std.json.parseFromSlice(RandomRow, gpa, rj, .{});
+        defer p.deinit();
+        try std.testing.expectEqualStrings("beta", p.value.dict_id);
+        try std.testing.expectEqualStrings("Beta", p.value.dict_short_title);
+    }
+
+    // 5. Group scope filter (including globally disabled dict)
+    try lib.setDictionaryEnabled("beta", false);
+    const grp_ids = [_][]const u8{"beta"};
+    const grp_json = try lib.saveGroupJson(null, "Flora", "leaf", &grp_ids);
+    defer gpa.free(grp_json);
+
+    const g_res = try lib.randomEntryJson("group:flora", 42);
+    defer gpa.free(g_res);
+    const gp = try std.json.parseFromSlice(RandomRow, gpa, g_res, .{});
+    defer gp.deinit();
+    try std.testing.expectEqualStrings("beta", gp.value.dict_id);
 }

@@ -7,6 +7,7 @@ import TheDictCore
 public final class DictionaryStore {
     public private(set) var dictionaries: [DictionaryInfo] = []
     public private(set) var groups: [DictionaryGroup] = []
+    public private(set) var wordOfTheDay: WordOfTheDay?
     public private(set) var searchHits: [SearchHit] = []
     public private(set) var history: [HistoryItem] = []
     public private(set) var bookmarks: [BookmarkItem] = []
@@ -116,6 +117,8 @@ public final class DictionaryStore {
     private static let hasSeenClipboardOnboardingKey = "thedict.hasSeenClipboardOnboarding"
     private static let syncProviderKey = "thedict.syncProvider"
     private static let installedCatalogMapKey = "thedict.installedCatalogMap"
+    private static let wotdDateKey = "thedict.wotdDateKey"
+    private static let wotdNonceKey = "thedict.wotdNonce"
 
     public init(
         library: TheDictLibrary,
@@ -168,6 +171,7 @@ public final class DictionaryStore {
             await reloadHistory()
             await reloadBookmarks()
             validateSelectedScope()
+            await loadWordOfTheDay()
             await configureSync(provider: syncProvider)
         } catch {
             errorMessage = error.localizedDescription
@@ -420,9 +424,119 @@ public final class DictionaryStore {
         await openWord(trimmed)
     }
 
+    // MARK: - Word of the Day
+
+    private static func todayDateString() -> String {
+        let comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+        let y = comps.year ?? 2026
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        return String(format: "%04d-%02d-%02d", y, m, d)
+    }
+
+    private static func stableWordOfTheDaySeed(dateKey: String, nonce: UInt64) -> UInt64 {
+        let input = "\(dateKey):\(nonce)"
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in input.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        return hash
+    }
+
+    private func syncedWordOfTheDayDateAndNonce() -> (dateKey: String, nonce: UInt64) {
+        let today = Self.todayDateString()
+        if userDefaults.string(forKey: Self.wotdDateKey) != today {
+            userDefaults.set(today, forKey: Self.wotdDateKey)
+            userDefaults.set(Int64(0), forKey: Self.wotdNonceKey)
+            return (today, 0)
+        }
+        let stored = userDefaults.object(forKey: Self.wotdNonceKey) as? NSNumber
+        let nonce = UInt64(bitPattern: stored?.int64Value ?? 0)
+        return (today, nonce)
+    }
+
+    private func totalEntriesInCurrentScope() -> Int64 {
+        switch selectedScope {
+        case .all:
+            return dictionaries.filter(\.enabled).reduce(0) { $0 + $1.entryCount }
+        case .dictionary(let id):
+            return dictionaries.first(where: { $0.id == id })?.entryCount ?? 0
+        case .group(let gid):
+            guard let group = groups.first(where: { $0.id == gid }) else { return 0 }
+            let idSet = Set(group.dictIds)
+            return dictionaries.filter { idSet.contains($0.id) }.reduce(0) { $0 + $1.entryCount }
+        }
+    }
+
+    public func loadWordOfTheDay() async {
+        let (today, nonce) = syncedWordOfTheDayDateAndNonce()
+        let seed = Self.stableWordOfTheDaySeed(dateKey: today, nonce: nonce)
+        wordOfTheDay = try? await library.randomEntry(scope: selectedScope, seed: seed)
+    }
+
+    public func refreshWordOfTheDay() async {
+        let previous = wordOfTheDay
+        let synced = syncedWordOfTheDayDateAndNonce()
+        let today = synced.dateKey
+        var nonce = synced.nonce &+ 1
+        userDefaults.set(today, forKey: Self.wotdDateKey)
+        userDefaults.set(Int64(bitPattern: nonce), forKey: Self.wotdNonceKey)
+
+        var next = try? await library.randomEntry(
+            scope: selectedScope,
+            seed: Self.stableWordOfTheDaySeed(dateKey: today, nonce: nonce)
+        )
+
+        if let prev = previous,
+           let candidate = next,
+           candidate.normKey == prev.normKey && candidate.dictId == prev.dictId,
+           totalEntriesInCurrentScope() > 1 {
+            nonce &+= 1
+            userDefaults.set(Int64(bitPattern: nonce), forKey: Self.wotdNonceKey)
+            next = try? await library.randomEntry(
+                scope: selectedScope,
+                seed: Self.stableWordOfTheDaySeed(dateKey: today, nonce: nonce)
+            )
+        }
+
+        wordOfTheDay = next
+    }
+
+    public func openWordOfTheDay() async {
+        guard let wotd = wordOfTheDay else { return }
+        if selectedScope.isSingleDictionary {
+            let isSameWord = currentLookup?.query.caseInsensitiveCompare(wotd.word) == .orderedSame
+            if let prev = currentLookup?.query, !isSameWord {
+                backStack.append(prev)
+            }
+            if !isSameWord {
+                collapsedDictIds.removeAll()
+            }
+            do {
+                let res = try await library.renderArticle(
+                    dictId: wotd.dictId,
+                    articleId: wotd.articleId,
+                    headword: wotd.word,
+                    theme: effectiveTheme,
+                    fontScale: fontScale
+                )
+                currentLookup = res
+                try? await library.addHistory(word: wotd.word, dictId: wotd.dictId)
+                await reloadHistory()
+                await syncCoordinator.notifyLocalChanges()
+            } catch {
+                errorMessage = error.localizedDescription
+            }
+        } else {
+            await openWord(wotd.word)
+        }
+    }
+
     public func selectScope(_ scope: SearchScope) async {
         temporaryScopeOverride = nil
         selectedScope = scope
+        await loadWordOfTheDay()
         if let active = currentLookup?.query, !active.isEmpty {
             await openWord(active, pushHistory: false)
         }
@@ -705,6 +819,7 @@ public final class DictionaryStore {
                 try await importSingleFile(url)
             }
             dictionaries = try await library.listDictionaries()
+            await loadWordOfTheDay()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -910,6 +1025,7 @@ public final class DictionaryStore {
 
             let updated = try await library.listDictionaries()
             dictionaries = updated
+            await loadWordOfTheDay()
 
             if let catalogId = trackAsCatalogId {
                 let newIds = updated.map(\.id).filter { !beforeIds.contains($0) }
@@ -1010,6 +1126,7 @@ public final class DictionaryStore {
         do {
             try await library.setEnabled(enabled, dictId: dict.id)
             dictionaries = try await library.listDictionaries()
+            await loadWordOfTheDay()
         } catch {
             errorMessage = error.localizedDescription
         }
@@ -1044,6 +1161,8 @@ public final class DictionaryStore {
             pruneInstalledCatalogMap(removedDictId: dict.id)
             if selectedScope == .dictionary(dict.id) {
                 await selectScope(.all)
+            } else {
+                await loadWordOfTheDay()
             }
         } catch {
             errorMessage = error.localizedDescription

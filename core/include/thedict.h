@@ -248,6 +248,18 @@ char* thedict_search_fulltext(
     char** err_out
 );
 
+/// Deterministically pick a random rich headword entry using `seed` (O(log N) lookup).
+/// `dict_id_filter` follows the same scope rules as `thedict_search` (NULL/empty, `"group:<id>"`, or `"<dict_id>"`).
+/// Returns a JSON object:
+/// `{"word":"...","norm_key":"...","dict_id":"...","dict_title":"...","dict_short_title":"...","article_id":123,"snippet":"..."}`
+/// or `"null"` when no matching dictionary contains entries.
+char* thedict_random_entry(
+    TheDictLibrary* lib,
+    const char* dict_id_filter,
+    uint64_t seed,
+    char** err_out
+);
+
 /// Build the FTS5 body index in-place for unindexed matching dictionaries
 /// (a single dictionary if `dict_id` is non-NULL/non-empty, or all enabled dictionaries if NULL/empty).
 /// Already-indexed dictionaries are skipped. `progress_cb` may be NULL.

@@ -1143,7 +1143,101 @@ pub const Reader = struct {
 
         return try hits.toOwnedSlice(self.allocator);
     }
+
+    fn queryRandomCandidate(self: *Reader, sql: []const u8, start_id: ?i64) !?SearchHit {
+        var stmt = try self.db.prepare(sql);
+        defer stmt.deinit();
+        if (start_id) |sid| {
+            try stmt.bindInt64(1, sid);
+        }
+        if (try stmt.step()) {
+            const word = try self.allocator.dupe(u8, stmt.columnText(0));
+            errdefer self.allocator.free(word);
+            const norm_key = try self.allocator.dupe(u8, stmt.columnText(1));
+            errdefer self.allocator.free(norm_key);
+            const article_id = stmt.columnInt64(2);
+            const snippet = try self.allocator.dupe(u8, stmt.columnText(3));
+            errdefer self.allocator.free(snippet);
+            const kind: HeadwordKind = if (stmt.columnInt(4) == 0) .primary else .alias;
+            return SearchHit{
+                .word = word,
+                .norm_key = norm_key,
+                .article_id = article_id,
+                .snippet = snippet,
+                .exact = true,
+                .kind = kind,
+                .match_tier = .exact,
+            };
+        }
+        return null;
+    }
+
+    /// Deterministic O(log N) random headword lookup seeded by `seed` (SplitMix64).
+    /// Prefers rich primary headwords (`kind = 0`, `length(snippet) >= 24`, `length(display_key) >= 3`),
+    /// wrapping around to `id >= 1`, and relaxing constraints for tiny dictionaries.
+    pub fn randomEntry(self: *Reader, seed: u64) !?SearchHit {
+        var max_id: i64 = 0;
+        {
+            var stmt = try self.db.prepare("SELECT MAX(id) FROM headwords;");
+            defer stmt.deinit();
+            if (try stmt.step()) {
+                max_id = stmt.columnInt64(0);
+            }
+        }
+        if (max_id <= 0) return null;
+
+        const mixed = splitMix64(seed);
+        const target_id: i64 = @intCast((mixed % @as(u64, @intCast(max_id))) + 1);
+
+        const sql_rich_from =
+            \\SELECT h.display_key, h.norm_key, h.article_id, a.snippet, h.kind
+            \\FROM headwords h
+            \\JOIN articles a ON a.id = h.article_id
+            \\WHERE h.id >= ?1 AND h.kind = 0 AND length(a.snippet) >= 24 AND length(h.display_key) >= 3
+            \\ORDER BY h.id ASC
+            \\LIMIT 1;
+        ;
+        if (try self.queryRandomCandidate(sql_rich_from, target_id)) |hit| return hit;
+
+        const sql_rich_wrap =
+            \\SELECT h.display_key, h.norm_key, h.article_id, a.snippet, h.kind
+            \\FROM headwords h
+            \\JOIN articles a ON a.id = h.article_id
+            \\WHERE h.id >= 1 AND h.kind = 0 AND length(a.snippet) >= 24 AND length(h.display_key) >= 3
+            \\ORDER BY h.id ASC
+            \\LIMIT 1;
+        ;
+        if (try self.queryRandomCandidate(sql_rich_wrap, null)) |hit| return hit;
+
+        const sql_any_from =
+            \\SELECT h.display_key, h.norm_key, h.article_id, a.snippet, h.kind
+            \\FROM headwords h
+            \\JOIN articles a ON a.id = h.article_id
+            \\WHERE h.id >= ?1
+            \\ORDER BY h.id ASC
+            \\LIMIT 1;
+        ;
+        if (try self.queryRandomCandidate(sql_any_from, target_id)) |hit| return hit;
+
+        const sql_any_wrap =
+            \\SELECT h.display_key, h.norm_key, h.article_id, a.snippet, h.kind
+            \\FROM headwords h
+            \\JOIN articles a ON a.id = h.article_id
+            \\WHERE h.id >= 1
+            \\ORDER BY h.id ASC
+            \\LIMIT 1;
+        ;
+        return try self.queryRandomCandidate(sql_any_wrap, null);
+    }
 };
+
+/// SplitMix64 mixing function for fast deterministic seeded selection.
+pub fn splitMix64(seed: u64) u64 {
+    var z = seed +% 0x9e3779b97f4a7c15;
+    z = (z ^ (z >> 30)) *% 0xbf58476d1ce4e5b9;
+    z = (z ^ (z >> 27)) *% 0x94d049bb133111eb;
+    return z ^ (z >> 31);
+}
 
 /// Returns true when `path`'s basename identifies a dark-mode-only alternate stylesheet
 /// (case-insensitive): `night.css`, `dark.css`, or ending with `-night.css`, `_night.css`,
@@ -2025,4 +2119,103 @@ test "dict_db getCssForTheme filters dark alternate stylesheets and orders them 
     try std.testing.expect(midnight_pos < dark_pos);
     try std.testing.expect(default_pos < night_pos);
     try std.testing.expect(midnight_pos < aard_night_pos);
+}
+
+test "dict_db Reader.randomEntry determinism, rich preference, and tiny fallback" {
+    const gpa = std.testing.allocator;
+    const rich_path = "/tmp/thedict_random_rich_test.thedict";
+    const tiny_path = "/tmp/thedict_random_tiny_test.thedict";
+    const empty_path = "/tmp/thedict_random_empty_test.thedict";
+    defer {
+        fs_util.removeFile(gpa, rich_path);
+        fs_util.removeFile(gpa, tiny_path);
+        fs_util.removeFile(gpa, empty_path);
+    }
+
+    // 1. Empty dictionary -> null
+    {
+        var w = try Writer.create(gpa, empty_path);
+        defer w.deinit();
+        try w.finish("empty", "Empty", "Empty", "", "native");
+    }
+    {
+        var r = try Reader.open(gpa, empty_path);
+        defer r.close();
+        try std.testing.expect((try r.randomEntry(42)) == null);
+    }
+
+    // 2. Rich dictionary with a mix of rich primary entries, short entries, and aliases
+    {
+        var w = try Writer.create(gpa, rich_path);
+        defer w.deinit();
+
+        const words = [_]struct { word: []const u8, body: []const u8 }{
+            .{ .word = "alacrity", .body = "<p>Brisk and cheerful readiness to act or respond quickly.</p>" },
+            .{ .word = "ephemeral", .body = "<p>Lasting for a very short time; transitory and fleeting.</p>" },
+            .{ .word = "halcyon", .body = "<p>Denoting a period of time in the past that was idyllically happy and peaceful.</p>" },
+            .{ .word = "luminous", .body = "<p>Full of or shedding light; bright or shining, especially in the dark.</p>" },
+            .{ .word = "mellifluous", .body = "<p>Sweet or musical; pleasant and smooth to hear.</p>" },
+            .{ .word = "serendipity", .body = "<p>The occurrence of finding valuable or agreeable things not sought for.</p>" },
+        };
+        for (words) |entry| {
+            const aid = try w.addArticle(entry.body, entry.word);
+            try w.addHeadword(entry.word, aid, .primary);
+        }
+        // Short word + alias should be skipped when rich entries exist
+        const short_aid = try w.addArticle("<p>An interjection.</p>", "oh");
+        try w.addHeadword("oh", short_aid, .primary);
+        try w.addHeadword("serendipitous", 6, .alias);
+
+        try w.finish("rich", "Rich Test", "Rich", "", "native");
+    }
+    {
+        var r = try Reader.open(gpa, rich_path);
+        defer r.close();
+
+        var hit1 = (try r.randomEntry(20260101)).?;
+        defer hit1.deinit(gpa);
+        var hit2 = (try r.randomEntry(20260101)).?;
+        defer hit2.deinit(gpa);
+
+        // Deterministic for identical seed
+        try std.testing.expectEqualStrings(hit1.word, hit2.word);
+        try std.testing.expectEqual(hit1.article_id, hit2.article_id);
+        try std.testing.expectEqual(HeadwordKind.primary, hit1.kind);
+        try std.testing.expect(hit1.word.len >= 3);
+        try std.testing.expect(hit1.snippet.len >= 24);
+
+        // Different seeds produce varied results and never pick "oh" or alias
+        var distinct = std.StringHashMap(void).init(gpa);
+        defer {
+            var it = distinct.keyIterator();
+            while (it.next()) |k| gpa.free(k.*);
+            distinct.deinit();
+        }
+        for (0..32) |i| {
+            var h = (try r.randomEntry(@intCast(i + 1))).?;
+            defer h.deinit(gpa);
+            try std.testing.expect(!std.mem.eql(u8, h.word, "oh"));
+            try std.testing.expectEqual(HeadwordKind.primary, h.kind);
+            if (!distinct.contains(h.word)) {
+                try distinct.put(try gpa.dupe(u8, h.word), {});
+            }
+        }
+        try std.testing.expect(distinct.count() >= 3);
+    }
+
+    // 3. Tiny dictionary with only short word & short snippet still returns a hit via fallback
+    {
+        var w = try Writer.create(gpa, tiny_path);
+        defer w.deinit();
+        const aid = try w.addArticle("<p>Ok.</p>", "ok");
+        try w.addHeadword("ok", aid, .primary);
+        try w.finish("tiny", "Tiny", "Tiny", "", "native");
+    }
+    {
+        var r = try Reader.open(gpa, tiny_path);
+        defer r.close();
+        var hit = (try r.randomEntry(7)).?;
+        defer hit.deinit(gpa);
+        try std.testing.expectEqualStrings("ok", hit.word);
+    }
 }

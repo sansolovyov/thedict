@@ -836,7 +836,7 @@ public struct DictionaryRootView: View {
         } else if store.dictionaries.isEmpty {
             emptyLibraryState
         } else {
-            recentHistoryList
+            editorialHomeView
         }
     }
 
@@ -1026,17 +1026,82 @@ public struct DictionaryRootView: View {
             .replacingOccurrences(of: "&#39;", with: "'")
     }
 
-    @ViewBuilder
-    private var recentHistoryList: some View {
-        if store.history.isEmpty {
-            VStack(spacing: 6) {
-                Text("Search any word, or use * and ? wildcards.")
-                    .font(.subheadline)
-                    .foregroundStyle(.tertiary)
+    private var activeScopeDictionaries: (header: String, dicts: [DictionaryInfo]) {
+        if case .group(let groupId) = store.selectedScope,
+           let group = store.groups.first(where: { $0.id == groupId }) {
+            let byId = Dictionary(uniqueKeysWithValues: store.dictionaries.map { ($0.id, $0) })
+            let groupDicts = group.dictIds.compactMap { byId[$0] }
+            return ("Group: \(group.name)", groupDicts)
+        }
+        return ("Searching in", enabledDictionaries)
+    }
+
+    private static func formatCompactEntryCount(_ count: Int64) -> String {
+        if count >= 1_000_000 {
+            let millions = Double(count) / 1_000_000.0
+            return String(format: "%.1fM", millions).replacingOccurrences(of: ".0M", with: "M")
+        }
+        if count >= 10_000 {
+            return "\(count / 1_000)k"
+        }
+        if count >= 1_000 {
+            let thousands = Double(count) / 1_000.0
+            return String(format: "%.1fk", thousands).replacingOccurrences(of: ".0k", with: "k")
+        }
+        return "\(count)"
+    }
+
+    private var editorialCardSurface: Color {
+        #if os(macOS)
+        Color(nsColor: .controlBackgroundColor).opacity(0.75)
+        #else
+        Color(.secondarySystemBackground).opacity(0.72)
+        #endif
+    }
+
+    private var editorialCardBorder: Color {
+        #if os(macOS)
+        Color(nsColor: .separatorColor).opacity(0.65)
+        #else
+        Color.primary.opacity(0.08)
+        #endif
+    }
+
+    private var editorialHomeView: some View {
+        List {
+            if let wotd = store.wordOfTheDay {
+                Section {
+                    wordOfTheDayCard(wotd)
+                        .frame(maxWidth: 680, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                        .listRowInsets(EdgeInsets(top: 12, leading: 16, bottom: 6, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-            List {
+
+            let scopeInfo = activeScopeDictionaries
+            if !scopeInfo.dicts.isEmpty {
+                Section {
+                    activeDictionariesStrip(header: scopeInfo.header, dicts: scopeInfo.dicts)
+                        .frame(maxWidth: 680, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                        .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
+            }
+
+            if store.history.isEmpty {
+                Section {
+                    searchTipsCard
+                        .frame(maxWidth: 680, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                        .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 16, trailing: 16))
+                        .listRowSeparator(.hidden)
+                        .listRowBackground(Color.clear)
+                }
+            } else {
                 Section {
                     ForEach(store.history) { item in
                         Button {
@@ -1059,12 +1124,21 @@ public struct DictionaryRootView: View {
                                         .background(.secondary.opacity(0.14), in: Capsule())
                                 }
                             }
+                            .frame(maxWidth: 680, alignment: .leading)
+                            .frame(maxWidth: .infinity)
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
                         .swipeActions {
                             Button("Delete", role: .destructive) {
                                 Task { await store.deleteHistoryItem(item) }
+                            }
+                        }
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                Task { await store.deleteHistoryItem(item) }
+                            } label: {
+                                Label("Delete", systemImage: "trash")
                             }
                         }
                     }
@@ -1090,11 +1164,199 @@ public struct DictionaryRootView: View {
                             Task { await store.clearHistory() }
                         }
                         .font(.caption)
+                        .buttonStyle(.borderless)
                     }
+                    .frame(maxWidth: 680, alignment: .leading)
+                    .frame(maxWidth: .infinity)
                     .textCase(nil)
                 }
             }
-            .listStyle(.plain)
+        }
+        .listStyle(.plain)
+        #if os(iOS)
+        .scrollContentBackground(.hidden)
+        #endif
+    }
+
+    private func wordOfTheDayCard(_ wotd: WordOfTheDay) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Text("WORD OF THE DAY")
+                    .font(.system(size: 11, weight: .semibold))
+                    .tracking(0.8)
+                    .foregroundStyle(TheDictBrand.accent)
+
+                Text(wotd.dictShortTitle)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(.quaternary.opacity(0.65), in: Capsule())
+
+                Spacer(minLength: 4)
+
+                Button {
+                    Task { await store.refreshWordOfTheDay() }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.borderless)
+                .tint(.secondary)
+                .help("Show another word")
+                .accessibilityLabel("Refresh Word of the Day")
+                .accessibilityIdentifier("wotd-refresh-button")
+            }
+
+            Button {
+                searchFocused = false
+                Task { await store.openWordOfTheDay() }
+            } label: {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(wotd.word)
+                        .font(.system(size: 26, weight: .bold, design: .serif))
+                        .foregroundStyle(Color.primary)
+                        .lineLimit(2)
+
+                    if !wotd.snippet.isEmpty {
+                        Text(wotd.snippet)
+                            .font(.system(size: 14))
+                            .foregroundStyle(Color.secondary)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .tint(.primary)
+            .accessibilityIdentifier("wotd-card")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(
+            editorialCardSurface,
+            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(editorialCardBorder, lineWidth: 1)
+        )
+    }
+
+    private func activeDictionariesStrip(header: String, dicts: [DictionaryInfo]) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(header)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer()
+                Button("Catalog") {
+                    showCatalogSheet = true
+                }
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(TheDictBrand.accent)
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("home-catalog-button")
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(dicts) { dict in
+                        let isSelected = store.selectedScope == .dictionary(dict.id)
+                        Button {
+                            Task {
+                                if isSelected {
+                                    await store.selectScope(.all)
+                                } else {
+                                    await store.selectScope(.dictionary(dict.id))
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Text(dict.shortTitle)
+                                    .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
+                                    .lineLimit(1)
+                                if dict.entryCount > 0 {
+                                    Text("·")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(.tertiary)
+                                    Text(Self.formatCompactEntryCount(dict.entryCount))
+                                        .font(.system(size: 12).monospacedDigit())
+                                        .foregroundStyle(isSelected ? TheDictBrand.accent.opacity(0.85) : .secondary)
+                                }
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(
+                                isSelected
+                                    ? AnyShapeStyle(TheDictBrand.accent.opacity(0.14))
+                                    : AnyShapeStyle(editorialCardSurface),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule()
+                                    .stroke(
+                                        isSelected ? TheDictBrand.accent.opacity(0.45) : editorialCardBorder,
+                                        lineWidth: 1
+                                    )
+                            )
+                            .foregroundStyle(isSelected ? TheDictBrand.accent : .primary)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityIdentifier("home-dict-chip-\(dict.id)")
+                    }
+                }
+                .padding(.vertical, 1)
+            }
+        }
+    }
+
+    private var searchTipsCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("SEARCH TIPS")
+                .font(.system(size: 11, weight: .semibold))
+                .tracking(0.8)
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 6) {
+                searchTipRow(symbol: "asterisk", text: "Use * for any characters (e.g. s*dipity)")
+                searchTipRow(symbol: "questionmark", text: "Use ? for a single character (e.g. ??at)")
+                searchTipRow(symbol: "doc.text.magnifyingglass", text: "Switch to Full Text to search inside definitions")
+                #if os(macOS)
+                searchTipRow(symbol: "command", text: "Press ⌘F anytime to jump to search")
+                #endif
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            editorialCardSurface.opacity(0.6),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(editorialCardBorder, lineWidth: 1)
+        )
+        .accessibilityIdentifier("home-search-tips")
+    }
+
+    private func searchTipRow(symbol: String, text: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.tertiary)
+                .frame(width: 16, alignment: .center)
+            Text(text)
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
         }
     }
 

@@ -317,6 +317,45 @@ public struct SearchHit: Codable, Identifiable, Hashable, Sendable {
     }
 }
 
+public struct WordOfTheDay: Codable, Identifiable, Hashable, Sendable {
+    public let word: String
+    public let normKey: String
+    public let dictId: String
+    public let dictTitle: String
+    public let dictShortTitle: String
+    public let articleId: Int64
+    public let snippet: String
+
+    public var id: String { "\(dictId):\(articleId):\(normKey)" }
+
+    public init(
+        word: String,
+        normKey: String,
+        dictId: String,
+        dictTitle: String,
+        dictShortTitle: String,
+        articleId: Int64,
+        snippet: String
+    ) {
+        self.word = word
+        self.normKey = normKey
+        self.dictId = dictId
+        self.dictTitle = dictTitle
+        self.dictShortTitle = dictShortTitle
+        self.articleId = articleId
+        self.snippet = snippet
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case word, snippet
+        case normKey = "norm_key"
+        case dictId = "dict_id"
+        case dictTitle = "dict_title"
+        case dictShortTitle = "dict_short_title"
+        case articleId = "article_id"
+    }
+}
+
 public struct LookupEntryMeta: Codable, Identifiable, Hashable, Sendable {
     public let dictId: String
     public let dictTitle: String

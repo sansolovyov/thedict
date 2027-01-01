@@ -328,6 +328,20 @@ public actor TheDictLibrary {
         return try decode([SearchHit].self, from: json)
     }
 
+    public func randomEntry(scope: SearchScope = .all, seed: UInt64) throws -> WordOfTheDay? {
+        let h = handle
+        let json = try Self.withOptionalCString(scope.rawFilter) { filter in
+            try Self.callString { err in
+                thedict_random_entry(h, filter, seed, &err)
+            }
+        }
+        let trimmed = json.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "null" {
+            return nil
+        }
+        return try decode(WordOfTheDay.self, from: trimmed)
+    }
+
     private final class ProgressBox: @unchecked Sendable {
         let handler: @Sendable (FullTextIndexingProgress) -> Void
         init(_ handler: @escaping @Sendable (FullTextIndexingProgress) -> Void) {

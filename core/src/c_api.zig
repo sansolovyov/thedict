@@ -564,6 +564,25 @@ export fn thedict_search_fulltext(
     return dupCString(json);
 }
 
+export fn thedict_random_entry(
+    lib: ?*TheDictLibrary,
+    dict_id_filter: ?[*:0]const u8,
+    seed: u64,
+    err_out: ?*?[*:0]u8,
+) ?[*:0]u8 {
+    if (err_out) |o| o.* = null;
+    const l = lib orelse {
+        setErr(err_out, error.InvalidArgument);
+        return null;
+    };
+    const json = l.randomEntryJson(optSpan(dict_id_filter), seed) catch |err| {
+        setErr(err_out, err);
+        return null;
+    };
+    defer c_allocator.free(json);
+    return dupCString(json);
+}
+
 export fn thedict_build_fulltext_index(
     lib: ?*TheDictLibrary,
     dict_id: ?[*:0]const u8,
@@ -1185,6 +1204,18 @@ test "C ABI dictionary groups CRUD and scoped search/lookup" {
     try std.testing.expect(err == null and lookup != null);
     defer thedict_free_string(lookup);
     try std.testing.expect(std.mem.indexOf(u8, std.mem.span(lookup.?), "\"found\":true") != null);
+
+    // Random entry respects group scope (even when dict is globally disabled)
+    const rand_grp = thedict_random_entry(lib, "group:english", 12345, &err);
+    try std.testing.expect(err == null and rand_grp != null);
+    defer thedict_free_string(rand_grp);
+    try std.testing.expect(std.mem.indexOf(u8, std.mem.span(rand_grp.?), "\"word\":\"hello\"") != null);
+
+    // Global scope has no enabled dicts -> "null"
+    const rand_empty = thedict_random_entry(lib, null, 12345, &err);
+    try std.testing.expect(err == null and rand_empty != null);
+    defer thedict_free_string(rand_empty);
+    try std.testing.expectEqualStrings("null", std.mem.span(rand_empty.?));
 
     const order_ids = [_][*:0]const u8{"english"};
     try std.testing.expectEqual(@as(i32, 0), thedict_set_group_order(lib, &order_ids, order_ids.len, &err));
